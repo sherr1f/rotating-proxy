@@ -1,0 +1,19 @@
+# Per §13.1: exclude everything, then re-include only what the build needs.
+# A small, deterministic build context is part of the reproducibility story and
+# also guarantees that a stray .env / secret can never be baked into an image.
+
+*
+
+!cmd
+!internal
+!go.mod
+!go.sum
+
+# Belt and braces: these must never enter the context even if a rule above
+# would otherwise re-include them.
+**/.env
+**/.env.*
+**/*_test.go
+**/testdata
+**/.git
+**/.DS_Store

@@ -1,0 +1,75 @@
+# Caddy's only jobs are TLS termination for the local .test domains and handing
+# the request to the Go proxy. It performs NO header policy beyond the §3.2
+# forwarding contract.
+
+{
+	# No admin API: nothing in this deployment reconfigures Caddy at runtime.
+	admin off
+	email internal@localhost
+}
+
+(proxy_to_go) {
+	reverse_proxy go-proxy:8080 {
+		# --- §3.2 contract -------------------------------------------------
+		# Caddy ALREADY, by default, passes `Host` through untouched and sets
+		# X-Forwarded-For, X-Forwarded-Proto and X-Forwarded-Host. So of the two
+		# header_up lines below only the first is load-bearing:
+		#
+		#   X-Proxy-Auth      -- REQUIRED. Without it the Go proxy answers 403.
+		#   X-Forwarded-Host  -- REDUNDANT but not conflicting. Plain
+		#                        `header_up Field Value` is a *set* (replace),
+		#                        and the value we set is the same one Caddy
+		#                        would set. It is kept as executable
+		#                        documentation of the routing contract: the Go
+		#                        side's primary routing key is this header, and
+		#                        a reader of this file should not have to know
+		#                        Caddy's defaults to see that.
+		#
+		# {$PROXY_SHARED_SECRET} is an ENVIRONMENT PLACEHOLDER substituted
+		# textually BEFORE the Caddyfile is parsed. That is why it works inside
+		# a snippet and inside a directive argument -- and why the secret must be
+		# a single token with no whitespace, quotes, braces or backslashes, or
+		# this file stops tokenising correctly. `openssl rand -hex 32` satisfies
+		# that; the Go side enforces it at startup (§8.2).
+		# The runtime alternative, {env.PROXY_SHARED_SECRET}, would allow secret
+		# rotation without re-parsing this file.
+		header_up X-Proxy-Auth {$PROXY_SHARED_SECRET}
+		header_up X-Forwarded-Host {http.request.host}
+
+		# -1 == flush immediately, no buffering. Without this Caddy buffers and
+		# SSE / chunked streaming / long-poll responses arrive in clumps or not
+		# at all. WebSocket upgrades are proxied natively over Caddy's HTTP/1.1
+		# connection to go-proxy and are unaffected by this setting.
+		flush_interval -1
+	}
+}
+
+# `.test` is reserved by RFC 2606 and is safe to squat on.
+# Do NOT use `.local`: RFC 6762 reserves it for mDNS and Avahi /
+# systemd-resolved will intercept the lookup before /etc/hosts-style resolution
+# behaves the way you expect.
+#
+# Resolution: add both names to /etc/hosts pointing at 127.0.0.1 (`make hosts`),
+# or run dnsmasq with `address=/test/127.0.0.1`.
+
+httpbin.test {
+	# Caddy's internal CA. No ACME, no public DNS, works offline.
+	# For a green padlock, trust the root: `caddy trust`, or import
+	# /data/caddy/pki/authorities/local/root.crt from the caddy_data volume.
+	# Plain-HTTP fallback if you would rather not trust a local CA: replace
+	# `tls internal` with nothing and add `auto_https off` to the global block.
+	tls internal
+	import proxy_to_go
+}
+
+api.test {
+	tls internal
+	import proxy_to_go
+}
+
+# Facebook browsing upstream. Caddy only terminates TLS and forwards; all
+# header policy lives in the Go proxy (config.yaml -> upstreams.facebook).
+facebook.test {
+	tls internal
+	import proxy_to_go
+}

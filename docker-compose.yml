@@ -1,0 +1,95 @@
+# Deployment topology (spec §13):
+#
+#   host :80/:443 ──▶ caddy ──(edge bridge, plaintext HTTP/1.1)──▶ go-proxy:8080 ──▶ upstream
+#
+# Only Caddy publishes ports. go-proxy has no `ports:` at all, so it is
+# unreachable from the host -- acceptance criterion 12.
+
+name: go-proxy
+
+services:
+  caddy:
+    # Pinned by digest (§13 "pin by digest in the committed file").
+    # Refresh: docker buildx imagetools inspect caddy:2-alpine --format '{{.Manifest.Digest}}'
+    image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    container_name: go-proxy-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      # Named volumes keep the internal CA's root key across restarts. Losing
+      # caddy_data means a new CA and a fresh "untrusted certificate" warning.
+      - caddy_data:/data
+      - caddy_config:/config
+    environment:
+      # Substituted into the Caddyfile at PARSE time via {$PROXY_SHARED_SECRET},
+      # so it must be a single whitespace-free token (§12).
+      PROXY_SHARED_SECRET: ${PROXY_SHARED_SECRET:?required - run `make secret` or `openssl rand -hex 32` and put it in .env}
+    networks: [edge]
+    depends_on:
+      go-proxy:
+        condition: service_healthy
+    security_opt:
+      - "no-new-privileges:true"
+    # Optional extra hardening; the official image runs as root to bind 80/443,
+    # so dropping ALL requires handing NET_BIND_SERVICE back:
+    #   cap_drop: [ALL]
+    #   cap_add: [NET_BIND_SERVICE]
+
+  go-proxy:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        VERSION: ${VERSION:-dev}
+    image: go-proxy:local
+    container_name: go-proxy
+    restart: unless-stopped
+    # NO `ports:`. Never publicly exposed (§13, acceptance 12).
+    # 8081 (health, §10.2) is deliberately not listed either: it is a separate
+    # http.Server and is reached only by the in-container healthcheck process.
+    expose:
+      - "8080"
+    volumes:
+      - ./config/config.yaml:/etc/proxy/config.yaml:ro
+    environment:
+      # Compared against Caddy's X-Proxy-Auth with subtle.ConstantTimeCompare (§3.2).
+      PROXY_SHARED_SECRET: ${PROXY_SHARED_SECRET:?required - run `make secret` or `openssl rand -hex 32` and put it in .env}
+      # Referenced by config.yaml as ${env:API_TOKEN}. Resolved at config load;
+      # missing OR EMPTY is a fatal startup error (§8.2), so this is `:?` and not
+      # the `:-` shown in §13 -- `:-` turns a forgotten token into a confusing
+      # crash loop instead of an immediate, legible compose error.
+      API_TOKEN: ${API_TOKEN:?required - any non-empty value works against the example api.example.com upstream}
+      # Empty is treated as "no limit" by the Go runtime. Set it (e.g. 48MiB) to
+      # reproduce the streaming/RSS acceptance test (§16.5).
+      GOMEMLIMIT: ${GOMEMLIMIT:-}
+    networks: [edge]
+    read_only: true
+    # read_only:true leaves no writable path at all; give the runtime a small
+    # scratch area rather than relying on it never needing one.
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    user: "65532:65532"          # "nonroot" in gcr.io/distroless/static-debian12
+    cap_drop: [ALL]
+    security_opt:
+      - "no-new-privileges:true"
+    healthcheck:
+      # Plain CMD, not CMD-SHELL: distroless has no /bin/sh, and no curl/wget.
+      # The binary probes its own :8081 /readyz and exits 0/1 (§10.2).
+      # Equivalent long form from §13:
+      #   ["CMD", "/proxy", "-healthcheck", "-health-addr", "127.0.0.1:8081"]
+      test: ["CMD", "/proxy", "-healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  caddy_data: {}
+  caddy_config: {}
+
+networks:
+  edge:
+    driver: bridge

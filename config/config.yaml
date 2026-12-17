@@ -1,0 +1,141 @@
+# go-proxy configuration (spec §8.1).
+#
+# Decoded with yaml.Decoder.KnownFields(true): an unknown key is a FATAL startup
+# error, not a warning. Durations are Go duration strings parsed with
+# time.ParseDuration. The whole file is immutable at runtime -- no request can
+# change any value here (§8.3).
+#
+# Everything below is validated at startup per §8.2; every failure names the
+# offending dotted key and all failures are reported at once.
+
+server:
+  listen:              ":8080"       # proxy listener; reached only from Caddy
+  health_listen:       ":8081"       # SEPARATE http.Server for /healthz + /readyz (§10.2).
+                                     # Binds all interfaces inside the container so the
+                                     # `proxy -healthcheck` process can reach 127.0.0.1:8081.
+                                     # Never routed through Caddy, never published, no
+                                     # admission check -- which is why it cannot collide
+                                     # with an upstream that has its own /healthz path.
+  read_header_timeout: 10s           # must be > 0; bounds the slowloris window
+  read_timeout:        0s            # 0 = unlimited. DO NOT SET. A non-zero ReadTimeout is a
+                                     # deadline on the WHOLE request including the body, so it
+                                     # truncates streaming / large uploads mid-flight.
+  write_timeout:       0s            # 0 = unlimited. DO NOT SET. A non-zero WriteTimeout is a
+                                     # deadline on the whole response, so it silently truncates
+                                     # SSE, WebSocket and any long download at that instant.
+                                     # The slowloris defence is read_header_timeout above.
+  idle_timeout:        120s
+  max_header_bytes:    1048576
+  shutdown_grace:      30s
+
+security:
+  # Name of the env var holding the Caddy->Go shared secret. The value is read at
+  # startup and compared with crypto/subtle.ConstantTimeCompare (§3.2).
+  # Must be >= 32 bytes with no whitespace, quotes, braces or backslashes, because
+  # Caddy substitutes it into the Caddyfile textually before parsing (§12).
+  shared_secret_env:     PROXY_SHARED_SECRET
+  max_request_body_size: 10485760      # 10 MiB
+  # true would let an upstream resolve to loopback/RFC1918/link-local and is an
+  # SSRF hole; leaving it false is what makes netguard's dial-time Control hook
+  # meaningful (§9.2).
+  allow_private_ips:     false
+  allowed_destinations:                # host allowlist, checked at startup
+    - "httpbin.org"
+    - "www.facebook.com"
+    - "api.example.com"
+
+logging:
+  level:            "info"
+  format:           "json"
+  # Values of these headers are replaced with [redacted] in every log line.
+  redact_headers:   ["Authorization", "Cookie", "Set-Cookie", "X-Api-Key", "X-Proxy-Auth"]
+  log_request_body: false
+
+upstreams:
+  httpbin:
+    local_domain: "httpbin.test"
+    target:       "https://httpbin.org"
+    rewrite_location: true
+
+    transport:
+      dial_timeout:            10s
+      response_header_timeout: 30s
+      max_idle_conns_per_host: 32
+      force_http2:             true
+
+    cookies:
+      forward_request_cookies: false
+      pass_set_cookie:         false
+      rewrite_domain:          true
+      force_secure:            true
+
+    request_headers:
+      mode: denylist
+      remove: ["X-Debug", "X-Internal"]
+      set:
+        User-Agent: "CustomProxy/1.0"
+        X-Proxy-Environment: "production"
+      add:
+        X-Trace: "${request_id}"        # X-Request-Id itself is set by the proxy (§4.1); naming it here is an error
+
+    response_headers:
+      mode: denylist
+      remove: ["X-Internal-Debug", "Server"]
+      set:
+        X-Proxy: "GoProxy"
+
+  api:
+    local_domain: "api.test"
+    target:       "https://api.example.com"
+    request_headers:
+      mode: allowlist
+      pass: ["Accept", "Accept-Language", "Content-Type", "Range"]
+      set:
+        # ${env:...} is resolved ONCE at config load, so the secret never lives in
+        # the compiled policy as a reference. A missing or empty API_TOKEN is a
+        # fatal startup error.
+        Authorization: "Bearer ${env:API_TOKEN}"
+    response_headers:
+      mode: denylist
+
+  # --- Facebook: browsing upstream -------------------------------------------
+  # See README §Scope. This forwards requests only; it does NOT rewrite response
+  # bodies, so absolute https://www.facebook.com URLs inside the returned HTML
+  # take the browser straight back to the real site on the first navigation.
+  facebook:
+    local_domain: "facebook.test"
+    target:       "https://www.facebook.com"
+    rewrite_location: true
+
+    transport:
+      dial_timeout:            10s
+      response_header_timeout: 30s
+      max_idle_conns_per_host: 32
+      force_http2:             true
+
+    cookies:
+      forward_request_cookies: true
+      pass_set_cookie:         true
+      rewrite_domain:          true
+      force_secure:            true
+
+    request_headers:
+      # denylist + empty set: forward the real browser's own User-Agent,
+      # Accept, Accept-Language etc. untouched. Overriding User-Agent here
+      # is an immediate bot-detection trip.
+      mode: denylist
+      remove: []
+
+    response_headers:
+      mode: denylist
+      # CSP would refuse to run facebook's own scripts from facebook.test.
+      # Removing it also removes that protection from your browser.
+      remove: ["Content-Security-Policy", "Content-Security-Policy-Report-Only", "Strict-Transport-Security"]
+
+    # Opt into response-body text rewriting (§1.2 is explicit this is otherwise
+    # out of scope). auto_host derives www.facebook.com -> facebook.test and
+    # facebook.com -> facebook.test from this upstream's target+local_domain.
+    # Textual bodies only; buffered and size-capped; NOT streamed.
+    body_rewrite:
+      enabled: true
+
