@@ -43,6 +43,7 @@ security:
     - "www.facebook.com"
     - "www.claude.com"
     - "claude.ai"
+    - "chatgpt.com"
     - "www.aljazeera.net"
     - "*.aljazeera.net"
     - "www.reddit.com"
@@ -257,6 +258,37 @@ upstreams:
       mode: denylist
       remove: []
 
+
+    response_headers:
+      mode: denylist
+      remove: ["X-Internal-Debug", "Server"]
+      set:
+        X-Proxy: "GoProxy"
+
+
+  chatgpt:
+    local_domain: "chatgpt.colasloth.com"
+    target:       "https://chatgpt.com"
+    rewrite_location: true
+
+    transport:
+      dial_timeout:            10s
+      response_header_timeout: 30s
+      max_idle_conns_per_host: 32
+      force_http2:             true
+
+    cookies:
+      forward_request_cookies: false
+      pass_set_cookie:         false
+      rewrite_domain:          true
+      force_secure:            true
+
+    request_headers:
+      # denylist + empty set: forward the real browser's own User-Agent,
+      # Accept, Accept-Language etc. untouched. Overriding User-Agent here
+      # is an immediate bot-detection trip.
+      mode: denylist
+      remove: []
 
     response_headers:
       mode: denylist

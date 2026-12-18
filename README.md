@@ -1,5 +1,7 @@
 # go-proxy — configuration-driven header-transformation reverse proxy
 
+!Read [How i ported the web to the web](https://developer.puter.com/blog/how-I-ported-the-web-to-the-web/)!
+
 A small Go HTTP reverse proxy that sits **behind Caddy** and applies
 **per-upstream request- and response-header transformation policies** to traffic
 bound for a fixed, administrator-defined set of upstream origins.
