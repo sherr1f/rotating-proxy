@@ -44,32 +44,17 @@
 	}
 }
 
-# `.test` is reserved by RFC 2606 and is safe to squat on.
-# Do NOT use `.local`: RFC 6762 reserves it for mDNS and Avahi /
-# systemd-resolved will intercept the lookup before /etc/hosts-style resolution
-# behaves the way you expect.
-#
-# Resolution: add both names to /etc/hosts pointing at 127.0.0.1 (`make hosts`),
-# or run dnsmasq with `address=/test/127.0.0.1`.
-
-httpbin.test {
-	# Caddy's internal CA. No ACME, no public DNS, works offline.
-	# For a green padlock, trust the root: `caddy trust`, or import
-	# /data/caddy/pki/authorities/local/root.crt from the caddy_data volume.
-	# Plain-HTTP fallback if you would rather not trust a local CA: replace
-	# `tls internal` with nothing and add `auto_https off` to the global block.
-	tls internal
-	import proxy_to_go
-}
-
-api.test {
-	tls internal
-	import proxy_to_go
-}
-
-# Facebook browsing upstream. Caddy only terminates TLS and forwards; all
-# header policy lives in the Go proxy (config.yaml -> upstreams.facebook).
-facebook.test {
+# A Caddy wildcard matches exactly ONE label, so `*.colasloth.com` covers
+# `aljazeera.colasloth.com` but NOT `askaj-api.aljazeera.colasloth.com` (two
+# labels under colasloth). Whole-domain upstreams (config: subdomains.enabled)
+# fan out to `<prefix>.<site>.colasloth.com`, so EACH such site needs its own
+# `*.<site>.colasloth.com` address here. This in turn requires:
+#   (a) a matching wildcard DNS record for `*.aljazeera.colasloth.com` -- per
+#       RFC 4592 a `*.colasloth.com` record does NOT cover names beneath
+#       `aljazeera.colasloth.com`, so it is a separate record; and
+#   (b) `tls internal`, which mints the wildcard cert for the new address.
+# Add one more `, *.<site>.colasloth.com` for every future whole-domain site.
+*.colasloth.com, *.aljazeera.colasloth.com {
 	tls internal
 	import proxy_to_go
 }

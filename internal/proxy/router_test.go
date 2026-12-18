@@ -6,6 +6,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/local/go-proxy/internal/config"
 )
 
 // hostRequest builds the minimum a routing-key decision needs: a Host and a
@@ -265,6 +267,114 @@ func TestRouter_ServeHTTP_421OnMiss(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("subdomain_of_a_non_wildcard_upstream_is_421", func(t *testing.T) {
+		// httpbin regression: a plain upstream never owns the subdomains under
+		// its local domain.
+		plain := mustUpstream(t, baseUpstreamConfig("httpbin", "httpbin.local", "https://httpbin.org"))
+		rtr, err := NewRouter([]*Upstream{plain})
+		if err != nil {
+			t.Fatalf("NewRouter() error = %v", err)
+		}
+		if _, ok := rtr.Lookup("foo.httpbin.local"); ok {
+			t.Fatal("a subdomain of a non-wildcard upstream must not route")
+		}
+	})
+}
+
+// wildcardUpstream builds a subdomains-enabled upstream whose target host is
+// www.<suffix>; the allowlist is irrelevant to Lookup (which only maps) so the
+// permissive testSecurity default is replaced with the matching wildcard.
+func wildcardUpstream(t *testing.T, name, localDomain, target string) *Upstream {
+	t.Helper()
+	cfg := baseUpstreamConfig(name, localDomain, target)
+	cfg.Subdomains = config.SubdomainsConfig{Enabled: true}
+	return mustUpstreamSec(t, cfg, subdomainSec("*."+cfg.SubdomainSuffix()))
+}
+
+// TestRouter_WildcardLookup covers the subdomain-wildcard routing of P3.
+func TestRouter_WildcardLookup(t *testing.T) {
+	t.Parallel()
+
+	wild := wildcardUpstream(t, "site", "site.local", "https://www.site.net")
+	explicit := mustUpstream(t, baseUpstreamConfig("api", "api.site.local", "https://api.example.com"))
+
+	t.Run("exact_beats_wildcard", func(t *testing.T) {
+		rt, err := NewRouter([]*Upstream{wild, explicit})
+		if err != nil {
+			t.Fatalf("NewRouter() error = %v", err)
+		}
+		if got, ok := rt.Lookup("api.site.local"); !ok || got != explicit {
+			t.Fatalf("Lookup(api.site.local) = %v,%v; want the explicit upstream", nameOf(got), ok)
+		}
+		if got, ok := rt.Lookup("foo.site.local"); !ok || got != wild {
+			t.Fatalf("Lookup(foo.site.local) = %v,%v; want the wildcard upstream", nameOf(got), ok)
+		}
+	})
+
+	t.Run("one_and_two_label_prefixes_route", func(t *testing.T) {
+		rt, _ := NewRouter([]*Upstream{wild})
+		for _, host := range []string{"foo.site.local", "a.b.site.local"} {
+			if got, ok := rt.Lookup(host); !ok || got != wild {
+				t.Fatalf("Lookup(%q) = %v,%v; want the wildcard upstream", host, nameOf(got), ok)
+			}
+		}
+	})
+
+	t.Run("invalid_prefix_is_a_miss", func(t *testing.T) {
+		rt, _ := NewRouter([]*Upstream{wild})
+		for _, host := range []string{"-bad.site.local", "a..b.site.local", "site.local.evil.test"} {
+			if _, ok := rt.Lookup(host); ok {
+				t.Fatalf("Lookup(%q) routed; an invalid prefix must miss", host)
+			}
+		}
+	})
+
+	t.Run("nested_bases_pick_longest", func(t *testing.T) {
+		inner := wildcardUpstream(t, "inner", "inner.site.local", "https://www.inner.site.net")
+		rt, err := NewRouter([]*Upstream{wild, inner})
+		if err != nil {
+			t.Fatalf("NewRouter() error = %v", err)
+		}
+		if got, ok := rt.Lookup("x.inner.site.local"); !ok || got != inner {
+			t.Fatalf("Lookup(x.inner.site.local) = %v,%v; want the longer (inner) base", nameOf(got), ok)
+		}
+		if got, ok := rt.Lookup("x.site.local"); !ok || got != wild {
+			t.Fatalf("Lookup(x.site.local) = %v,%v; want the site base", nameOf(got), ok)
+		}
+	})
+
+	t.Run("invalid_prefix_serves_421", func(t *testing.T) {
+		rt, _ := NewRouter([]*Upstream{wild})
+		req := httptest.NewRequest(http.MethodGet, "/x", nil)
+		req.Host = "-bad.site.local"
+		rec := httptest.NewRecorder()
+		rt.ServeHTTP(rec, req)
+
+		res := rec.Result()
+		defer res.Body.Close()
+		if res.StatusCode != http.StatusMisdirectedRequest {
+			t.Fatalf("status = %d, want 421", res.StatusCode)
+		}
+		var body map[string]string
+		if err := json.NewDecoder(res.Body).Decode(&body); err != nil {
+			t.Fatalf("decoding body: %v", err)
+		}
+		if body["error"] != "no_route" {
+			t.Fatalf("error = %q, want no_route (no new code for a wildcard miss)", body["error"])
+		}
+	})
+}
+
+func nameOf(u *Upstream) string {
+	if u == nil {
+		return "<nil>"
+	}
+	return u.name
+}
+
+func TestRouter_ServeHTTP_421OnMiss_hit(t *testing.T) {
+	t.Parallel()
 
 	t.Run("hit_reaches_the_upstream_not_the_421", func(t *testing.T) {
 		backend, received := captureBackend(t, func(w http.ResponseWriter, _ *http.Request) {

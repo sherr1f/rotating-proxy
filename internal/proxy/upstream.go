@@ -33,6 +33,16 @@ type Upstream struct {
 	cookies         config.CookieConfig
 	rewriteLocation bool
 
+	// hosts is the whole-domain subdomain mapper, or nil when the subdomains
+	// feature is off for this upstream. When non-nil the request path resolves
+	// the outbound host dynamically instead of always dialling target.Host.
+	hosts *hostMap
+	// destinations is an immutable copy of the security destination policy,
+	// kept per-upstream so the request path can re-check a dynamically resolved
+	// subdomain host against the allowlist — defence in depth behind the
+	// transport's dial-time SSRF guard (§9.1, §9.2).
+	destinations config.SecurityConfig
+
 	requestPolicy  *headers.Policy
 	responsePolicy *headers.Policy
 	bodyRewriter   *bodyRewriter
@@ -87,10 +97,23 @@ func NewUpstream(cfg *config.UpstreamConfig, sec *config.SecurityConfig, log *sl
 		return nil, fmt.Errorf("proxy: upstream %q: response_headers: %w", name, err)
 	}
 
+	// The whole-domain subdomain mapper (nil when the feature is off). Built
+	// before the body rewriter so its suffix can feed the auto-host pairs.
+	hosts, err := newHostMap(cfg, localDomain, target)
+	if err != nil {
+		return nil, err
+	}
+
 	// Response-body text rewriting is the §1.2 content-rewriting exclusion
 	// opted into per upstream. The rewriter is nil (feature off) unless
-	// body_rewrite.enabled is set and resolves to at least one rule.
-	rewriter, err := compileBodyRewriter(name, target, localDomain, cfg.BodyRewrite)
+	// body_rewrite.enabled is set and resolves to at least one rule. When the
+	// subdomains feature is on, the registrable suffix is also handed to the
+	// rewriter so sub.<suffix> occurrences fold to sub.<localDomain>.
+	subdomainSuffix := ""
+	if hosts != nil {
+		subdomainSuffix = hosts.upstreamSuffix
+	}
+	rewriter, err := compileBodyRewriter(name, target, localDomain, cfg.BodyRewrite, subdomainSuffix)
 	if err != nil {
 		return nil, err
 	}
@@ -106,6 +129,8 @@ func NewUpstream(cfg *config.UpstreamConfig, sec *config.SecurityConfig, log *sl
 		target:          target,
 		cookies:         cfg.Cookies,
 		rewriteLocation: cfg.RewriteLocation,
+		hosts:           hosts,
+		destinations:    *sec,
 		requestPolicy:   requestPolicy,
 		responsePolicy:  responsePolicy,
 		bodyRewriter:    rewriter,
@@ -219,6 +244,29 @@ func (u *Upstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if rc.ClientIP == "" {
 		rc.ClientIP = clientIP(r)
 	}
+
+	// Resolve the outbound host. For a non-subdomain upstream (hosts == nil) it
+	// is always target.Host, so every existing direct-call test — which drives
+	// arbitrary client hosts through a plain upstream — behaves exactly as
+	// before. For a subdomain upstream, a client host strictly UNDER the local
+	// domain is mapped to the matching upstream subdomain; a prefix the mapper
+	// rejects, or a resolved host the allowlist does not cover, is a 421 here
+	// (no new error code: the closed set of §11.2 is unchanged, and the miss is
+	// indistinguishable from a routing miss). The apex (ClientHost ==
+	// localDomain) is deliberately left on the target.Host path. This write
+	// happens on the handler goroutine before ReverseProxy.ServeHTTP, so it is
+	// ordered before every read by Rewrite, ModifyResponse and the access log.
+	rc.UpstreamHost = u.target.Host
+	if u.hosts != nil && isUnderDomain(rc.ClientHost, u.localDomain) {
+		resolved, ok := u.hosts.toUpstream(rc.ClientHost)
+		if !ok || !u.destinations.DestinationAllowed(resolved) {
+			rc.ErrorCode = string(CodeNoRoute)
+			WriteJSONError(w, http.StatusMisdirectedRequest, CodeNoRoute, rc.RequestID)
+			return
+		}
+		rc.UpstreamHost = withTargetPort(resolved, u.target)
+	}
+
 	// ReverseProxy merges the upstream's headers into w with copyHeader,
 	// which Adds rather than replaces, so an X-Request-Id an earlier
 	// middleware already stamped here would sit alongside the one
@@ -307,6 +355,24 @@ func ensureInfo(r *http.Request) (*http.Request, *reqctx.Info) {
 		r = r.WithContext(reqctx.With(ctx, rc))
 	}
 	return r, rc
+}
+
+// isUnderDomain reports whether host is a strict subdomain of domain (ends in
+// "."+domain). The apex (host == domain) is NOT under it, which is what keeps
+// the apex on the static-target path.
+func isUnderDomain(host, domain string) bool {
+	return strings.HasSuffix(host, "."+domain)
+}
+
+// withTargetPort re-attaches target's port (if any) to a resolved host, so the
+// outbound authority keeps the port the operator configured on the target (a
+// test backend on 127.0.0.1:NNNN, say). host is never an IP literal here, so
+// net.JoinHostPort's bracketing never applies.
+func withTargetPort(host string, target *url.URL) string {
+	if p := target.Port(); p != "" {
+		return net.JoinHostPort(host, p)
+	}
+	return host
 }
 
 // clientProto derives the client-facing scheme from the inbound

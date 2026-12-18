@@ -942,7 +942,7 @@ func TestAccessLog_RedactionEndToEnd(t *testing.T) {
 	if line["request_id"] == "" {
 		t.Fatal("the access line has no request_id")
 	}
-	for _, field := range []string{"client_ip", "upstream", "method", "status", "duration_ms", "bytes_out", "error", "hijacked", "body_limit_exceeded"} {
+	for _, field := range []string{"client_ip", "upstream", "upstream_host", "method", "status", "duration_ms", "bytes_out", "error", "hijacked", "body_limit_exceeded"} {
 		if _, ok := line[field]; !ok {
 			t.Errorf("the access line is missing the %q field (§10.3)", field)
 		}

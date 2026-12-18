@@ -40,9 +40,13 @@ security:
   # meaningful (§9.2).
   allow_private_ips:     false
   allowed_destinations:                # host allowlist, checked at startup
-    - "httpbin.org"
     - "www.facebook.com"
-    - "api.example.com"
+    - "www.claude.com"
+    - "claude.ai"
+    - "www.aljazeera.net"
+    - "*.aljazeera.net"
+    - "www.reddit.com"
+    - "www.google.com"
 
 logging:
   level:            "info"
@@ -52,58 +56,14 @@ logging:
   log_request_body: false
 
 upstreams:
-  httpbin:
-    local_domain: "httpbin.test"
-    target:       "https://httpbin.org"
-    rewrite_location: true
-
-    transport:
-      dial_timeout:            10s
-      response_header_timeout: 30s
-      max_idle_conns_per_host: 32
-      force_http2:             true
-
-    cookies:
-      forward_request_cookies: false
-      pass_set_cookie:         false
-      rewrite_domain:          true
-      force_secure:            true
-
-    request_headers:
-      mode: denylist
-      remove: ["X-Debug", "X-Internal"]
-      set:
-        User-Agent: "CustomProxy/1.0"
-        X-Proxy-Environment: "production"
-      add:
-        X-Trace: "${request_id}"        # X-Request-Id itself is set by the proxy (§4.1); naming it here is an error
-
-    response_headers:
-      mode: denylist
-      remove: ["X-Internal-Debug", "Server"]
-      set:
-        X-Proxy: "GoProxy"
-
-  api:
-    local_domain: "api.test"
-    target:       "https://api.example.com"
-    request_headers:
-      mode: allowlist
-      pass: ["Accept", "Accept-Language", "Content-Type", "Range"]
-      set:
-        # ${env:...} is resolved ONCE at config load, so the secret never lives in
-        # the compiled policy as a reference. A missing or empty API_TOKEN is a
-        # fatal startup error.
-        Authorization: "Bearer ${env:API_TOKEN}"
-    response_headers:
-      mode: denylist
-
   # --- Facebook: browsing upstream -------------------------------------------
-  # See README §Scope. This forwards requests only; it does NOT rewrite response
-  # bodies, so absolute https://www.facebook.com URLs inside the returned HTML
-  # take the browser straight back to the real site on the first navigation.
+  # See README "Opt-in body rewriting". This upstream enables body_rewrite
+  # (below), so absolute www.facebook.com / facebook.com URLs in textual
+  # response bodies are bent back to facebook.test instead of taking the browser
+  # straight to the real site. Buffered, size-capped, textual bodies only -- it
+  # trades away streaming for that upstream and does NOT defeat login/anti-bot.
   facebook:
-    local_domain: "facebook.test"
+    local_domain: "facebook.colasloth.com"
     target:       "https://www.facebook.com"
     rewrite_location: true
 
@@ -138,4 +98,168 @@ upstreams:
     # Textual bodies only; buffered and size-capped; NOT streamed.
     body_rewrite:
       enabled: true
+      # auto_host only knows this upstream's OWN target. Any other domain whose
+      # occurrences should be bent back at the proxy is listed here. Each entry
+      # covers both forms -- "instagram.com" also rewrites "www.instagram.com"
+      # -- so a cross-site link in facebook's HTML lands on instagram.test
+      # instead of the real site. Bare hostnames only: no scheme, port or path.
+      # For anything that is not a hostname, use `rules` (literal from/to).
+      hosts:
+        - from: "facebook.com"
+          to:   "facebook.colasloth.com"
 
+  claude:
+    local_domain: "claude.colasloth.com"
+    target:       "https://claude.ai"
+    rewrite_location: true
+
+    transport:
+      dial_timeout:            10s
+      response_header_timeout: 30s
+      max_idle_conns_per_host: 32
+      force_http2:             true
+
+    cookies:
+      forward_request_cookies: false
+      pass_set_cookie:         false
+      rewrite_domain:          true
+      force_secure:            true
+
+    request_headers:
+      # denylist + empty set: forward the real browser's own User-Agent,
+      # Accept, Accept-Language etc. untouched. Overriding User-Agent here
+      # is an immediate bot-detection trip.
+      mode: denylist
+      remove: []
+
+
+    response_headers:
+      mode: denylist
+      remove: ["X-Internal-Debug", "Server"]
+      set:
+        X-Proxy: "GoProxy"
+        
+  # --- Al Jazeera: whole-domain browsing upstream ----------------------------
+  # Unlike the single-host browsing upstreams above, this one owns the ENTIRE
+  # aljazeera.net registrable domain (subdomains.enabled below). The site's HTML
+  # is served from www.aljazeera.net, but the browser then makes same-origin
+  # fetches to api-<something>.aljazeera.net; those are CORS-guarded, so hitting
+  # them from a renamed origin is blocked. Whole-domain mode maps every
+  # <prefix>.aljazeera.colasloth.com <-> <prefix>.aljazeera.net so those API
+  # subdomains ride the proxy too and the Origin/Referer/ACAO rewriting keeps
+  # CORS happy. See README "Whole-domain sites (`subdomains`)".
+  aljazeera:
+    local_domain: "aljazeera.colasloth.com"
+    target:       "https://www.aljazeera.net"
+    rewrite_location: true
+
+    # Whole-domain proxying: <prefix>.aljazeera.colasloth.com dials
+    # <prefix>.aljazeera.net, and the apex maps to the target (www.aljazeera.net).
+    # This REQUIRES the covering "*.aljazeera.net" entry in
+    # security.allowed_destinations (startup fails naming that entry otherwise).
+    subdomains:
+      enabled: true
+      # upstream_suffix auto-derives to aljazeera.net from the target host
+      # (www.aljazeera.net minus a leading "www."); stated here for clarity.
+      upstream_suffix: "aljazeera.net"
+
+    transport:
+      dial_timeout:            10s
+      response_header_timeout: 30s
+      max_idle_conns_per_host: 32
+      force_http2:             true
+
+    cookies:
+      # Cookies stay OFF: this is unauthenticated browsing, and the CORS fix is
+      # Origin/Referer + Access-Control-Allow-Origin rewriting, not sessions.
+      forward_request_cookies: false
+      pass_set_cookie:         false
+      rewrite_domain:          true
+      force_secure:            true
+
+    request_headers:
+      # denylist + empty set: forward the real browser's own User-Agent,
+      # Accept, Accept-Language etc. untouched. Overriding User-Agent here
+      # is an immediate bot-detection trip.
+      mode: denylist
+      remove: []
+
+
+    response_headers:
+      mode: denylist
+      # CSP / HSTS would refuse to run aljazeera's own scripts from the renamed
+      # origin (same as the facebook/instagram browsing upstreams). Removing them
+      # also removes those protections from your browser.
+      remove: ["X-Internal-Debug", "Server", "Content-Security-Policy", "Content-Security-Policy-Report-Only", "Strict-Transport-Security"]
+      set:
+        X-Proxy: "GoProxy"
+
+    # auto_host derives www.aljazeera.net -> aljazeera.colasloth.com and the
+    # "www."-stripped parent aljazeera.net -> aljazeera.colasloth.com, and the
+    # subdomain suffix auto-pairs every <prefix>.aljazeera.net back to
+    # <prefix>.aljazeera.colasloth.com. Explicit `hosts:` for aljazeera.net /
+    # www.aljazeera.net would therefore be redundant, so none are listed.
+    body_rewrite:
+      enabled: true
+
+  reddit:
+    local_domain: "reddit.colasloth.com"
+    target:       "https://www.reddit.com"
+    rewrite_location: true
+
+    transport:
+      dial_timeout:            10s
+      response_header_timeout: 30s
+      max_idle_conns_per_host: 32
+      force_http2:             true
+
+    cookies:
+      forward_request_cookies: false
+      pass_set_cookie:         false
+      rewrite_domain:          true
+      force_secure:            true
+
+    request_headers:
+      # denylist + empty set: forward the real browser's own User-Agent,
+      # Accept, Accept-Language etc. untouched. Overriding User-Agent here
+      # is an immediate bot-detection trip.
+      mode: denylist
+      remove: []
+
+
+    response_headers:
+      mode: denylist
+      remove: ["X-Internal-Debug", "Server"]
+      set:
+        X-Proxy: "GoProxy"
+
+  google:
+    local_domain: "google.colasloth.com"
+    target:       "https://www.google.com"
+    rewrite_location: true
+
+    transport:
+      dial_timeout:            10s
+      response_header_timeout: 30s
+      max_idle_conns_per_host: 32
+      force_http2:             true
+
+    cookies:
+      forward_request_cookies: false
+      pass_set_cookie:         false
+      rewrite_domain:          true
+      force_secure:            true
+
+    request_headers:
+      # denylist + empty set: forward the real browser's own User-Agent,
+      # Accept, Accept-Language etc. untouched. Overriding User-Agent here
+      # is an immediate bot-detection trip.
+      mode: denylist
+      remove: []
+
+
+    response_headers:
+      mode: denylist
+      remove: ["X-Internal-Debug", "Server"]
+      set:
+        X-Proxy: "GoProxy"

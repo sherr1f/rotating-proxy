@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"net/textproto"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1028,6 +1029,233 @@ func TestValidate_ErrorShape(t *testing.T) {
 		var c *Config
 		if err := c.Validate(); err == nil {
 			t.Error("a nil config must not validate")
+		}
+	})
+}
+
+// TestValidate_BodyRewriteHosts covers the user-configurable host mappings.
+// Each malformed entry has to come back with its own dotted key so the
+// operator fixes the whole file in one restart (§8.2).
+func TestValidate_BodyRewriteHosts(t *testing.T) {
+	withHosts := func(hosts ...BodyRewriteHost) func(*Config) {
+		return func(c *Config) {
+			up(c).BodyRewrite = BodyRewriteConfig{Enabled: true, Hosts: hosts}
+		}
+	}
+
+	runCases(t, []validateCase{
+		{
+			name:   "valid_mapping",
+			mutate: withHosts(BodyRewriteHost{From: "instagram.com", To: "instagram.test"}),
+			wantOK: true,
+		},
+		{
+			name:   "www_form_is_valid_too",
+			mutate: withHosts(BodyRewriteHost{From: "www.instagram.com", To: "instagram.test"}),
+			wantOK: true,
+		},
+		{
+			name:     "empty_from",
+			mutate:   withHosts(BodyRewriteHost{To: "instagram.test"}),
+			wantKeys: []string{"upstreams.api.body_rewrite.hosts[0].from"},
+		},
+		{
+			name:     "empty_to",
+			mutate:   withHosts(BodyRewriteHost{From: "instagram.com"}),
+			wantKeys: []string{"upstreams.api.body_rewrite.hosts[0].to"},
+		},
+		{
+			name:     "from_with_scheme",
+			mutate:   withHosts(BodyRewriteHost{From: "https://instagram.com", To: "instagram.test"}),
+			wantKeys: []string{"upstreams.api.body_rewrite.hosts[0].from"},
+		},
+		{
+			name:     "from_with_path",
+			mutate:   withHosts(BodyRewriteHost{From: "instagram.com/p", To: "instagram.test"}),
+			wantKeys: []string{"upstreams.api.body_rewrite.hosts[0].from"},
+		},
+		{
+			name:     "to_with_scheme",
+			mutate:   withHosts(BodyRewriteHost{From: "instagram.com", To: "https://instagram.test"}),
+			wantKeys: []string{"upstreams.api.body_rewrite.hosts[0].to"},
+		},
+		{
+			name:     "from_equals_to",
+			mutate:   withHosts(BodyRewriteHost{From: "instagram.test", To: "instagram.test"}),
+			wantKeys: []string{"upstreams.api.body_rewrite.hosts[0]"},
+		},
+		{
+			name: "every_bad_entry_is_reported_at_once",
+			mutate: withHosts(
+				BodyRewriteHost{From: "instagram.com", To: "instagram.test"},
+				BodyRewriteHost{From: "", To: "threads.test"},
+				BodyRewriteHost{From: "threads.net", To: ""},
+			),
+			wantKeys: []string{
+				"upstreams.api.body_rewrite.hosts[1].from",
+				"upstreams.api.body_rewrite.hosts[2].to",
+			},
+		},
+		{
+			name: "disabled_block_is_not_checked",
+			mutate: func(c *Config) {
+				up(c).BodyRewrite = BodyRewriteConfig{
+					Enabled: false,
+					Hosts:   []BodyRewriteHost{{From: "https://nonsense", To: ""}},
+				}
+			},
+			wantOK: true,
+		},
+		{
+			name: "literal_rule_from_equals_to",
+			mutate: func(c *Config) {
+				up(c).BodyRewrite = BodyRewriteConfig{
+					Enabled: true,
+					Rules:   []BodyRewriteRule{{From: "x", To: "x"}},
+				}
+			},
+			wantKeys: []string{"upstreams.api.body_rewrite.rules[0]"},
+		},
+		{
+			name: "negative_max_bytes",
+			mutate: func(c *Config) {
+				up(c).BodyRewrite = BodyRewriteConfig{Enabled: true, MaxBytes: -1}
+			},
+			wantKeys: []string{"upstreams.api.body_rewrite.max_bytes"},
+		},
+		{
+			name: "cr_in_rule_to_rejected",
+			mutate: func(c *Config) {
+				up(c).BodyRewrite = BodyRewriteConfig{
+					Enabled: true,
+					Rules:   []BodyRewriteRule{{From: "old.cdn", To: "new.cdn\r\nSet-Cookie: x=1"}},
+				}
+			},
+			wantKeys: []string{"upstreams.api.body_rewrite.rules[0].to"},
+		},
+		{
+			name: "lf_in_rule_from_rejected",
+			mutate: func(c *Config) {
+				up(c).BodyRewrite = BodyRewriteConfig{
+					Enabled: true,
+					Rules:   []BodyRewriteRule{{From: "a\nb", To: "c"}},
+				}
+			},
+			wantKeys: []string{"upstreams.api.body_rewrite.rules[0].from"},
+		},
+		{
+			name: "nul_in_rule_to_rejected",
+			mutate: func(c *Config) {
+				up(c).BodyRewrite = BodyRewriteConfig{
+					Enabled: true,
+					Rules:   []BodyRewriteRule{{From: "x", To: "y\x00z"}},
+				}
+			},
+			wantKeys: []string{"upstreams.api.body_rewrite.rules[0].to"},
+		},
+		{
+			name:     "lf_in_host_from_rejected",
+			mutate:   withHosts(BodyRewriteHost{From: "insta\ngram.com", To: "instagram.test"}),
+			wantKeys: []string{"upstreams.api.body_rewrite.hosts[0].from"},
+		},
+		{
+			name:     "cr_in_host_to_rejected",
+			mutate:   withHosts(BodyRewriteHost{From: "instagram.com", To: "instagram.test\r"}),
+			wantKeys: []string{"upstreams.api.body_rewrite.hosts[0].to"},
+		},
+		{
+			name: "valid_rule_with_empty_to_is_a_deletion",
+			mutate: func(c *Config) {
+				up(c).BodyRewrite = BodyRewriteConfig{
+					Enabled: true,
+					Rules:   []BodyRewriteRule{{From: "drop-me", To: ""}},
+				}
+			},
+			wantOK: true,
+		},
+	})
+}
+
+// TestValidate_BodyRewriteHeaders covers the rewrite_headers list: a header
+// the compiler silently drops must produce a startup WARNING (never a fatal
+// error) so the operator is not misled, while a rewritable header and the nil
+// default both load cleanly.
+func TestValidate_BodyRewriteHeaders(t *testing.T) {
+	withHeaders := func(names ...string) func(*Config) {
+		return func(c *Config) {
+			ns := append([]string(nil), names...)
+			up(c).BodyRewrite = BodyRewriteConfig{Enabled: true, RewriteHeaders: &ns}
+		}
+	}
+
+	t.Run("excluded_header_warns_but_does_not_fail", func(t *testing.T) {
+		for _, name := range []string{"Set-Cookie", "set-cookie", "Location", "Connection", "Transfer-Encoding"} {
+			t.Run(name, func(t *testing.T) {
+				warnings := captureWarnings(t)
+				c := validConfig()
+				withHeaders(name)(c)
+				if err := c.Validate(); err != nil {
+					t.Fatalf("an excluded rewrite_headers entry must warn, not fail:\n%v", err)
+				}
+				if len(*warnings) == 0 {
+					t.Fatalf("no warning emitted for excluded header %q", name)
+				}
+				w := strings.Join(*warnings, "\n")
+				if !strings.Contains(w, "rewrite_headers[0]") {
+					t.Errorf("warning does not name the key: %q", w)
+				}
+				canon := textproto.CanonicalMIMEHeaderKey(name)
+				if !strings.Contains(w, canon) {
+					t.Errorf("warning does not name the header %q: %q", canon, w)
+				}
+			})
+		}
+	})
+
+	t.Run("mix_keeps_the_valid_entry_and_warns_on_the_excluded_one", func(t *testing.T) {
+		warnings := captureWarnings(t)
+		c := validConfig()
+		withHeaders("Reporting-Endpoints", "Set-Cookie")(c)
+		if err := c.Validate(); err != nil {
+			t.Fatalf("a mixed rewrite_headers list must still load:\n%v", err)
+		}
+		w := strings.Join(*warnings, "\n")
+		if !strings.Contains(w, "rewrite_headers[1]") || !strings.Contains(w, "Set-Cookie") {
+			t.Errorf("want a warning naming the excluded entry at index 1, got: %q", w)
+		}
+		if strings.Contains(w, "Reporting-Endpoints") {
+			t.Errorf("the rewritable header must not warn: %q", w)
+		}
+	})
+
+	t.Run("normal_header_entry_is_silent_and_valid", func(t *testing.T) {
+		warnings := captureWarnings(t)
+		c := validConfig()
+		withHeaders("Reporting-Endpoints", "Report-To")(c)
+		if err := c.Validate(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(*warnings) != 0 {
+			t.Errorf("rewritable headers must not warn, got: %v", *warnings)
+		}
+	})
+
+	t.Run("nil_and_empty_lists_do_not_warn", func(t *testing.T) {
+		warnings := captureWarnings(t)
+		// nil pointer: the default set, nothing to warn about.
+		c := validConfig()
+		up(c).BodyRewrite = BodyRewriteConfig{Enabled: true, Rules: []BodyRewriteRule{{From: "a", To: "b"}}}
+		if err := c.Validate(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		// explicit empty slice: header rewriting off.
+		c = validConfig()
+		withHeaders()(c)
+		if err := c.Validate(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(*warnings) != 0 {
+			t.Errorf("want no warnings, got: %v", *warnings)
 		}
 	})
 }

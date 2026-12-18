@@ -9,7 +9,7 @@ PKG         := ./cmd/proxy
 IMAGE       := go-proxy:local
 CONFIG      := config/config.yaml
 COVERPROFILE:= coverage.out
-DOMAINS     := httpbin.test api.test facebook.test
+DOMAINS     := httpbin.test api.test facebook.test instagram.test claude.test aljazeera.test
 
 # Stamped into the binary. Falls back to "dev" outside a git checkout.
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)

@@ -30,7 +30,45 @@ const setCookieKey = "Set-Cookie"
 //
 // Deleting Set-Cookie entirely when pass_set_cookie is false is the caller's
 // job; this function assumes the cookies are being passed through.
+//
+// It is a thin wrapper over RewriteSetCookiesFunc with the single-host mapping
+// of §7.4: a cookie Domain (minus a leading dot) equal to the upstream host is
+// rewritten to localDomain, and nothing else. The whole-domain subdomain mode
+// calls RewriteSetCookiesFunc directly with a mapper that handles every host
+// under the suffix.
 func RewriteSetCookies(h http.Header, upstreamHost, localDomain string, rewriteDomain, forceSecure, clientHTTPS bool) {
+	host := hostWithoutPort(upstreamHost)
+	// host == "" disables the domain rewrite entirely, matching the historical
+	// behaviour: there is nothing to compare an incoming Domain against.
+	doDomain := rewriteDomain && localDomain != "" && host != ""
+	mapDomain := func(d string) (string, bool) {
+		if strings.EqualFold(d, host) {
+			return localDomain, true
+		}
+		return "", false
+	}
+	RewriteSetCookiesFunc(h, mapDomain, doDomain, forceSecure, clientHTTPS)
+}
+
+// RewriteSetCookiesFunc is the general form of RewriteSetCookies: the caller
+// supplies mapDomain, which maps a cookie Domain (already stripped of a leading
+// dot) to the local domain it should carry, reporting false to leave it alone.
+// This is what lets the subdomain mode map a whole family of upstream hosts
+// (aljazeera.net, x.aljazeera.net, ...) onto the matching local subdomains,
+// while the single-host wrapper above keeps the §7.4 behaviour byte-for-byte.
+//
+// For each Set-Cookie value:
+//
+//  1. Parse it with http.ParseSetCookie. On error the original bytes are kept
+//     verbatim — a cookie this proxy cannot understand is relayed, never
+//     dropped.
+//  2. If doDomain and mapDomain accepts the cookie's Domain (minus a leading
+//     dot), replace it with the mapped value.
+//  3. If forceSecure and the client connection is HTTPS, add Secure.
+//  4. Re-serialise only if something changed. An untouched cookie keeps its
+//     exact original bytes, because Cookie.String() normalises attribute
+//     spelling and order and silently drops attributes Go does not model.
+func RewriteSetCookiesFunc(h http.Header, mapDomain func(string) (string, bool), doDomain, forceSecure, clientHTTPS bool) {
 	if h == nil {
 		return
 	}
@@ -39,14 +77,11 @@ func RewriteSetCookies(h http.Header, upstreamHost, localDomain string, rewriteD
 		return
 	}
 
-	doDomain := rewriteDomain && localDomain != ""
 	doSecure := forceSecure && clientHTTPS
 	if !doDomain && !doSecure {
 		return
 	}
-
-	host := hostWithoutPort(upstreamHost)
-	if host == "" {
+	if mapDomain == nil {
 		doDomain = false
 		if !doSecure {
 			return
@@ -63,9 +98,11 @@ func RewriteSetCookies(h http.Header, upstreamHost, localDomain string, rewriteD
 		}
 
 		modified := false
-		if doDomain && c.Domain != "" && strings.EqualFold(strings.TrimPrefix(c.Domain, "."), host) {
-			c.Domain = localDomain
-			modified = true
+		if doDomain && c.Domain != "" {
+			if mapped, ok := mapDomain(strings.TrimPrefix(c.Domain, ".")); ok {
+				c.Domain = mapped
+				modified = true
+			}
 		}
 		if doSecure && !c.Secure {
 			c.Secure = true

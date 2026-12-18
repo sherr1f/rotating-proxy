@@ -411,6 +411,105 @@ func TestRewrite_UpgradePairSurvivesAllowlist(t *testing.T) {
 	}
 }
 
+// TestRewrite_SubdomainMapping covers the request-path half of the whole-domain
+// feature: the outbound host is the resolved subdomain host (port carried), the
+// RawPath survives the host swap, Origin/Referer are mapped, and a plain
+// upstream's request is left byte-identical.
+func TestRewrite_SubdomainMapping(t *testing.T) {
+	t.Parallel()
+
+	backend, received := captureBackend(t, nil)
+	port := mustURL(t, backend.URL).Port()
+	cfg := baseUpstreamConfig("site", "site.local", "http://www.site.test:"+port)
+	cfg.AllowInsecureUpstream = true
+	cfg.Subdomains = config.SubdomainsConfig{Enabled: true}
+	u := mustUpstreamSec(t, cfg, subdomainSec("*.site.test"))
+	dialTo(u, backend.URL[len("http://"):])
+
+	t.Run("mapped_host_with_port_and_raw_path", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/a%2Fb//c", nil)
+		req.Host = "askaj-api.site.local"
+		u.ServeHTTP(httptest.NewRecorder(), req)
+		got := <-received
+		if want := "askaj-api.site.test:" + port; got.Host != want {
+			t.Fatalf("outbound Host = %q, want %q (resolved subdomain + target port)", got.Host, want)
+		}
+		if got.EscapedPath != "/a%2Fb//c" {
+			t.Fatalf("EscapedPath = %q, want /a%%2Fb//c; RawPath must survive the host swap", got.EscapedPath)
+		}
+	})
+
+	t.Run("origin_and_referer_mapped", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/x", nil)
+		req.Host = "askaj-api.site.local"
+		req.Header.Set("Origin", "https://site.local")
+		req.Header.Set("Referer", "https://other.site.local/path?q=1")
+		u.ServeHTTP(httptest.NewRecorder(), req)
+		got := <-received
+		if want := "http://www.site.test:" + port; got.Header.Get("Origin") != want {
+			t.Fatalf("Origin = %q, want %q (apex maps to the static target host)", got.Header.Get("Origin"), want)
+		}
+		if want := "http://other.site.test:" + port + "/path?q=1"; got.Header.Get("Referer") != want {
+			t.Fatalf("Referer = %q, want %q (host mapped, path kept)", got.Header.Get("Referer"), want)
+		}
+	})
+
+	t.Run("null_and_foreign_origin_untouched", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/x", nil)
+		req.Host = "askaj-api.site.local"
+		req.Header.Set("Origin", "null")
+		req.Header.Set("Referer", "https://example.com/elsewhere")
+		u.ServeHTTP(httptest.NewRecorder(), req)
+		got := <-received
+		if got.Header.Get("Origin") != "null" {
+			t.Fatalf("Origin = %q, want null untouched", got.Header.Get("Origin"))
+		}
+		if got.Header.Get("Referer") != "https://example.com/elsewhere" {
+			t.Fatalf("Referer = %q, want the foreign value untouched", got.Header.Get("Referer"))
+		}
+	})
+
+	t.Run("upstream_host_recorded_in_reqctx", func(t *testing.T) {
+		info := &reqctx.Info{}
+		req := httptest.NewRequest(http.MethodGet, "/x", nil)
+		req.Host = "askaj-api.site.local"
+		req = req.WithContext(reqctx.With(req.Context(), info))
+		u.ServeHTTP(httptest.NewRecorder(), req)
+		<-received
+		if want := "askaj-api.site.test:" + port; info.UpstreamHost != want {
+			t.Fatalf("reqctx.UpstreamHost = %q, want %q", info.UpstreamHost, want)
+		}
+	})
+}
+
+// TestRewrite_NonSubdomainOriginUntouched proves a plain upstream never touches
+// Origin/Referer — the subdomain CORS step is inert when hosts is nil, so the
+// request reaches the backend byte-identical to before the feature existed.
+func TestRewrite_NonSubdomainOriginUntouched(t *testing.T) {
+	t.Parallel()
+
+	backend, received := captureBackend(t, nil)
+	u := mustUpstream(t, baseUpstreamConfig("plain", "plain.test", backend.URL))
+
+	req := httptest.NewRequest(http.MethodGet, "/x", nil)
+	req.Host = "plain.test"
+	req.Header.Set("Origin", "https://plain.test")
+	req.Header.Set("Referer", "https://plain.test/page")
+	u.ServeHTTP(httptest.NewRecorder(), req)
+
+	got := <-received
+	if got.Header.Get("Origin") != "https://plain.test" {
+		t.Fatalf("Origin = %q, want it untouched for a non-subdomain upstream", got.Header.Get("Origin"))
+	}
+	if got.Header.Get("Referer") != "https://plain.test/page" {
+		t.Fatalf("Referer = %q, want it untouched", got.Header.Get("Referer"))
+	}
+	backendHost := mustURL(t, backend.URL).Host
+	if got.Host != backendHost {
+		t.Fatalf("outbound Host = %q, want the static target host %q", got.Host, backendHost)
+	}
+}
+
 func mustURL(t *testing.T, raw string) *url.URL {
 	t.Helper()
 	u, err := url.Parse(raw)

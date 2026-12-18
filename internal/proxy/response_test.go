@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -10,6 +11,147 @@ import (
 	"github.com/local/go-proxy/internal/config"
 	"github.com/local/go-proxy/internal/reqctx"
 )
+
+// aljazeeraSubUpstream is the aljazeera-shaped subdomain upstream the P5 tables
+// use: local aljazeera.colasloth.com, target www.aljazeera.net, suffix
+// aljazeera.net, the whole suffix allowed. mod tweaks the config before build.
+func aljazeeraSubUpstream(t *testing.T, mod func(*config.UpstreamConfig)) *Upstream {
+	t.Helper()
+	cfg := baseUpstreamConfig("aj", "aljazeera.colasloth.com", "https://www.aljazeera.net")
+	cfg.Subdomains = config.SubdomainsConfig{Enabled: true}
+	if mod != nil {
+		mod(cfg)
+	}
+	return mustUpstreamSec(t, cfg, subdomainSec("*.aljazeera.net"))
+}
+
+// subInfo is a resolved request for askaj-api.aljazeera.colasloth.com: the
+// client host, the dialled upstream host and the client scheme the response
+// rewrites read.
+func subInfo() *reqctx.Info {
+	return &reqctx.Info{
+		RequestID:    "rid-sub",
+		ClientHost:   "askaj-api.aljazeera.colasloth.com",
+		ClientProto:  "https",
+		UpstreamHost: "askaj-api.aljazeera.net",
+	}
+}
+
+func TestModifyResponse_SubdomainLocation(t *testing.T) {
+	t.Parallel()
+	u := aljazeeraSubUpstream(t, nil)
+
+	tests := []struct {
+		name     string
+		location string
+		want     string
+		why      string
+	}{
+		{name: "self_redirect_same_resolved_host", location: "https://askaj-api.aljazeera.net/next", want: "https://askaj-api.aljazeera.colasloth.com/next", why: "the resolved subdomain host maps back to the client host"},
+		{name: "sibling_www_target", location: "https://www.aljazeera.net/home", want: "https://aljazeera.colasloth.com/home", why: "the static target host maps to the apex local domain"},
+		{name: "bare_suffix", location: "https://aljazeera.net/x", want: "https://aljazeera.colasloth.com/x"},
+		{name: "other_sibling_subdomain", location: "https://other.aljazeera.net/p?q=1", want: "https://other.aljazeera.colasloth.com/p?q=1"},
+		{name: "foreign_untouched", location: "https://example.com/x", want: "https://example.com/x"},
+		{name: "relative_untouched", location: "/dashboard", want: "/dashboard"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h := http.Header{"Location": []string{tc.location}}
+			u.rewriteLocationHeader(context.Background(), h, subInfo())
+			if got := h.Get("Location"); got != tc.want {
+				t.Fatalf("Location = %q, want %q (%s)", got, tc.want, tc.why)
+			}
+		})
+	}
+
+	t.Run("rewrite_location_false_relays_untouched", func(t *testing.T) {
+		off := aljazeeraSubUpstream(t, func(c *config.UpstreamConfig) { c.RewriteLocation = false })
+		h := http.Header{"Location": []string{"https://www.aljazeera.net/home"}}
+		off.rewriteLocationHeader(context.Background(), h, subInfo())
+		if got := h.Get("Location"); got != "https://www.aljazeera.net/home" {
+			t.Fatalf("Location = %q, want it untouched when rewrite_location is false", got)
+		}
+	})
+}
+
+func TestModifyResponse_SubdomainCookieDomain(t *testing.T) {
+	t.Parallel()
+	u := aljazeeraSubUpstream(t, func(c *config.UpstreamConfig) {
+		c.Cookies = config.CookieConfig{PassSetCookie: true, RewriteDomain: true}
+	})
+
+	h := http.Header{}
+	h.Add("Set-Cookie", "s=1; Domain=.aljazeera.net; Path=/")
+	h.Add("Set-Cookie", "t=2; Domain=x.aljazeera.net; Path=/")
+	h.Add("Set-Cookie", "u=3; Domain=example.com; Path=/")
+	res := newResponse(http.StatusOK, subInfo(), h)
+	if err := u.modifyResponse(res); err != nil {
+		t.Fatalf("modifyResponse error = %v", err)
+	}
+
+	got := res.Header["Set-Cookie"]
+	joined := strings.Join(got, "\n")
+	if !strings.Contains(joined, "Domain=aljazeera.colasloth.com") {
+		t.Errorf("cookie 's' Domain not mapped to apex: %v", got)
+	}
+	if !strings.Contains(joined, "Domain=x.aljazeera.colasloth.com") {
+		t.Errorf("cookie 't' Domain not mapped to sibling: %v", got)
+	}
+	if !strings.Contains(joined, "Domain=example.com") {
+		t.Errorf("foreign cookie 'u' Domain should be left alone: %v", got)
+	}
+}
+
+func TestModifyResponse_CORSAllowOrigin(t *testing.T) {
+	t.Parallel()
+	u := aljazeeraSubUpstream(t, nil)
+
+	tests := []struct {
+		name  string
+		acao  string
+		want  string
+		touch bool
+	}{
+		{name: "target_origin_mapped_back", acao: "https://www.aljazeera.net", want: "https://aljazeera.colasloth.com", touch: true},
+		{name: "sibling_origin_mapped_back", acao: "https://askaj-api.aljazeera.net", want: "https://askaj-api.aljazeera.colasloth.com", touch: true},
+		{name: "wildcard_untouched", acao: "*", want: "*", touch: false},
+		{name: "foreign_untouched", acao: "https://example.com", want: "https://example.com", touch: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h := http.Header{"Access-Control-Allow-Origin": []string{tc.acao}}
+			u.rewriteCORS(h, subInfo())
+			if got := h.Get("Access-Control-Allow-Origin"); got != tc.want {
+				t.Fatalf("ACAO = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("vary_and_credentials_untouched", func(t *testing.T) {
+		h := http.Header{}
+		h.Set("Access-Control-Allow-Origin", "https://askaj-api.aljazeera.net")
+		h.Set("Access-Control-Allow-Credentials", "true")
+		h.Set("Vary", "Origin")
+		u.rewriteCORS(h, subInfo())
+		if h.Get("Access-Control-Allow-Credentials") != "true" {
+			t.Errorf("Access-Control-Allow-Credentials was altered")
+		}
+		if h.Get("Vary") != "Origin" {
+			t.Errorf("Vary was altered")
+		}
+	})
+
+	t.Run("204_preflight_acao_still_mapped", func(t *testing.T) {
+		h := http.Header{"Access-Control-Allow-Origin": []string{"https://askaj-api.aljazeera.net"}}
+		res := newResponse(http.StatusNoContent, subInfo(), h)
+		if err := u.modifyResponse(res); err != nil {
+			t.Fatalf("modifyResponse error = %v", err)
+		}
+		if got := res.Header.Get("Access-Control-Allow-Origin"); got != "https://askaj-api.aljazeera.colasloth.com" {
+			t.Fatalf("ACAO on a 204 = %q, want the mapped origin (header rewrite is status-independent)", got)
+		}
+	})
+}
 
 // newResponse builds the shape ModifyResponse receives: a response whose
 // Request is the outbound clone, whose context chains back to the inbound one

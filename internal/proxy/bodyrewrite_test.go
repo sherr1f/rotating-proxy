@@ -3,10 +3,13 @@ package proxy
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/local/go-proxy/internal/config"
@@ -60,38 +63,6 @@ func gzipBytes(t *testing.T, p []byte) []byte {
 		t.Fatalf("gzip close: %v", err)
 	}
 	return buf.Bytes()
-}
-
-// TestBodyRewrite_CrossChunkStraddle proves buffering fixes a match split
-// across two upstream write flushes — the whole reason not to stream a
-// bytes.Replace.
-func TestBodyRewrite_CrossChunkStraddle(t *testing.T) {
-	t.Parallel()
-
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/html")
-		fl, ok := w.(http.Flusher)
-		if !ok {
-			t.Errorf("backend ResponseWriter is not a Flusher")
-			return
-		}
-		// "www.facebook.com" straddles the two flushes.
-		io.WriteString(w, "<a href=https://www.faceb")
-		fl.Flush()
-		io.WriteString(w, "ook.com/x>link</a>")
-		fl.Flush()
-	}))
-	t.Cleanup(backend.Close)
-
-	u := mustUpstream(t, fbConfig(t, backend.URL))
-	_, body := doGet(t, u, "facebook.test")
-
-	if !strings.Contains(string(body), "https://facebook.test/x") {
-		t.Fatalf("straddled host was not rewritten; got %q", body)
-	}
-	if strings.Contains(string(body), "facebook.com") {
-		t.Fatalf("original host still present after rewrite: %q", body)
-	}
 }
 
 // TestBodyRewrite_GzipDecodedRewrittenIdentity checks a gzip body is decoded,
@@ -600,5 +571,532 @@ func TestBodyRewrite_HeaderRewriteExcludesCookieAndLocation(t *testing.T) {
 	// exclusion is targeted, not a blanket disable.
 	if got := res.Header.Get("Report-To"); !strings.Contains(got, "facebook.test") {
 		t.Fatalf("Report-To = %q, want it rewritten", got)
+	}
+}
+
+// TestBodyRewrite_ConfiguredHostsExpandBothForms checks that a
+// body_rewrite.hosts entry is expanded into both the bare and the "www." form
+// however it is written, so one line of config catches every occurrence of a
+// domain this upstream does not itself target.
+func TestBodyRewrite_ConfiguredHostsExpandBothForms(t *testing.T) {
+	t.Parallel()
+
+	for _, written := range []string{"instagram.com", "www.instagram.com", "  Instagram.COM "} {
+		t.Run(written, func(t *testing.T) {
+			br, err := compileBodyRewriter("fb", mustURL(t, "https://www.facebook.com"), "facebook.test",
+				config.BodyRewriteConfig{
+					Enabled: true,
+					Hosts:   []config.BodyRewriteHost{{From: written, To: "instagram.test"}},
+				})
+			if err != nil {
+				t.Fatalf("compileBodyRewriter error = %v", err)
+			}
+			if br == nil {
+				t.Fatalf("rewriter is nil; hosts entry produced no rule")
+			}
+
+			got := br.replacer.Replace(`<a href="https://www.instagram.com/a"> and bare instagram.com/b`)
+			if strings.Contains(got, "instagram.com") {
+				t.Fatalf("an instagram.com form survived: %q", got)
+			}
+			if !strings.Contains(got, "https://instagram.test/a") {
+				t.Fatalf("www.instagram.com not rewritten: %q", got)
+			}
+			if !strings.Contains(got, "instagram.test/b") {
+				t.Fatalf("bare instagram.com not rewritten: %q", got)
+			}
+			// The upstream's own auto-host rules must still apply alongside.
+			if got := br.replacer.Replace("www.facebook.com"); got != "facebook.test" {
+				t.Fatalf("auto-host rule lost when hosts is set: %q", got)
+			}
+		})
+	}
+
+	t.Run("hosts_alone_without_auto_host", func(t *testing.T) {
+		off := false
+		br, err := compileBodyRewriter("fb", mustURL(t, "https://www.facebook.com"), "facebook.test",
+			config.BodyRewriteConfig{
+				Enabled:  true,
+				AutoHost: &off,
+				Hosts:    []config.BodyRewriteHost{{From: "instagram.com", To: "instagram.test"}},
+			})
+		if err != nil {
+			t.Fatalf("compileBodyRewriter error = %v", err)
+		}
+		if br == nil {
+			t.Fatalf("rewriter is nil; a hosts entry alone must enable rewriting")
+		}
+		if got := br.replacer.Replace("www.facebook.com and instagram.com"); got != "www.facebook.com and instagram.test" {
+			t.Fatalf("got %q: auto_host off must leave the target host alone while hosts still applies", got)
+		}
+	})
+
+	t.Run("longest_from_still_wins", func(t *testing.T) {
+		// cdn.instagram.com must not be half-rewritten by the shorter
+		// instagram.com rule.
+		br, err := compileBodyRewriter("fb", mustURL(t, "https://www.facebook.com"), "facebook.test",
+			config.BodyRewriteConfig{
+				Enabled: true,
+				Hosts: []config.BodyRewriteHost{
+					{From: "instagram.com", To: "instagram.test"},
+					{From: "cdn.instagram.com", To: "cdn.instagram.test"},
+				},
+			})
+		if err != nil {
+			t.Fatalf("compileBodyRewriter error = %v", err)
+		}
+		if got := br.replacer.Replace("cdn.instagram.com"); got != "cdn.instagram.test" {
+			t.Fatalf("got %q, want the longer rule to win", got)
+		}
+	})
+
+	t.Run("malformed_entries_are_startup_errors", func(t *testing.T) {
+		for name, h := range map[string]config.BodyRewriteHost{
+			"empty_from": {From: "", To: "instagram.test"},
+			"empty_to":   {From: "instagram.com", To: ""},
+			"from_eq_to": {From: "instagram.test", To: "instagram.test"},
+		} {
+			t.Run(name, func(t *testing.T) {
+				_, err := compileBodyRewriter("fb", mustURL(t, "https://www.facebook.com"), "facebook.test",
+					config.BodyRewriteConfig{Enabled: true, Hosts: []config.BodyRewriteHost{h}})
+				if err == nil {
+					t.Fatalf("compileBodyRewriter(%+v) = nil error, want a startup error", h)
+				}
+				if !strings.Contains(err.Error(), "body_rewrite.hosts[0]") {
+					t.Fatalf("error %q does not name the offending key", err)
+				}
+			})
+		}
+	})
+}
+
+// fbRewriter builds a facebook-style *bodyRewriter directly (auto-host off,
+// explicit host rules) for unit-level tests that call apply without a full
+// request round-trip. mut may adjust the config (e.g. MaxBytes) before compile.
+func fbRewriter(t *testing.T, mut func(*config.BodyRewriteConfig)) *bodyRewriter {
+	t.Helper()
+	off := false
+	cfg := config.BodyRewriteConfig{
+		Enabled:  true,
+		AutoHost: &off,
+		Rules: []config.BodyRewriteRule{
+			{From: "www.facebook.com", To: "facebook.test"},
+			{From: "facebook.com", To: "facebook.test"},
+		},
+	}
+	if mut != nil {
+		mut(&cfg)
+	}
+	br, err := compileBodyRewriter("fb", mustURL(t, "https://www.facebook.com"), "facebook.test", cfg)
+	if err != nil {
+		t.Fatalf("compileBodyRewriter error = %v", err)
+	}
+	if br == nil {
+		t.Fatalf("rewriter is nil")
+	}
+	return br
+}
+
+// textRes builds a 200 text/html response whose body is bodyR, with an outbound
+// GET request attached (apply reads res.Request.Method).
+func textRes(body io.ReadCloser, hdr http.Header) *http.Response {
+	if hdr == nil {
+		hdr = http.Header{}
+	}
+	if hdr.Get("Content-Type") == "" {
+		hdr.Set("Content-Type", "text/html")
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     hdr,
+		Body:       body,
+		Request:    httptest.NewRequest(http.MethodGet, "/", nil),
+	}
+}
+
+func drain(t *testing.T, res *http.Response) []byte {
+	t.Helper()
+	b, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatalf("reading rewritten body: %v", err)
+	}
+	res.Body.Close()
+	return b
+}
+
+// perReadChunks is a ReadCloser that returns exactly one chunk per Read call,
+// forcing the proxy's buffering to span multiple reads. This makes the
+// cross-chunk straddle deterministic instead of relying on two loopback
+// flushes failing to coalesce.
+type perReadChunks struct {
+	chunks [][]byte
+	i      int
+}
+
+func (c *perReadChunks) Read(p []byte) (int, error) {
+	if c.i >= len(c.chunks) {
+		return 0, io.EOF
+	}
+	n := copy(p, c.chunks[c.i])
+	if n < len(c.chunks[c.i]) {
+		// p was smaller than the chunk; keep the remainder for the next Read.
+		c.chunks[c.i] = c.chunks[c.i][n:]
+		return n, nil
+	}
+	c.i++
+	return n, nil
+}
+
+func (c *perReadChunks) Close() error { return nil }
+
+// TestBodyRewrite_CrossChunkStraddle proves apply buffers the whole body before
+// replacing, so a match split across two separate reads is still applied. A
+// per-read replacer would never form "facebook.com" and would fail this.
+func TestBodyRewrite_CrossChunkStraddle(t *testing.T) {
+	t.Parallel()
+
+	br := fbRewriter(t, nil)
+	body := &perReadChunks{chunks: [][]byte{
+		[]byte("<a href=https://www.faceb"),
+		[]byte("ook.com/x>link</a>"),
+	}}
+	res := textRes(body, nil)
+
+	br.apply(context.Background(), discardLogger(), res)
+	got := string(drain(t, res))
+
+	if !strings.Contains(got, "https://facebook.test/x") {
+		t.Fatalf("straddled host was not rewritten across reads; got %q", got)
+	}
+	if strings.Contains(got, "facebook.com") {
+		t.Fatalf("original host still present after rewrite: %q", got)
+	}
+}
+
+// TestBodyRewrite_CorruptGzipRestoresOriginal locks the restore path: a body
+// labelled gzip but not decodable is relayed byte-for-byte with its gzip
+// encoding and status intact, and a warning is logged.
+func TestBodyRewrite_CorruptGzipRestoresOriginal(t *testing.T) {
+	t.Parallel()
+
+	br := fbRewriter(t, nil)
+	garbage := []byte("\x1f\x8b not really gzip, mentions www.facebook.com here")
+
+	hdr := http.Header{}
+	hdr.Set("Content-Type", "text/html")
+	hdr.Set("Content-Encoding", "gzip")
+	res := textRes(io.NopCloser(bytes.NewReader(append([]byte(nil), garbage...))), hdr)
+
+	var logbuf bytes.Buffer
+	logger := slogText(&logbuf)
+	br.apply(context.Background(), logger, res)
+
+	got := drain(t, res)
+	if !bytes.Equal(got, garbage) {
+		t.Fatalf("corrupt gzip body was altered:\n got %q\nwant %q", got, garbage)
+	}
+	if res.Header.Get("Content-Encoding") != "gzip" {
+		t.Fatalf("Content-Encoding = %q, want gzip preserved on restore", res.Header.Get("Content-Encoding"))
+	}
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status changed to %d on restore", res.StatusCode)
+	}
+	if !strings.Contains(logbuf.String(), "level=WARN") {
+		t.Fatalf("expected a WARN log on gzip decode failure; got %q", logbuf.String())
+	}
+}
+
+// TestBodyRewrite_ZipBombDecompressedOverCapPassedThrough checks a gzip body
+// whose DECOMPRESSED size exceeds MaxBytes (but whose compressed size does not)
+// is relayed untouched — the cap is enforced on the decompressed stream, so a
+// small payload cannot be inflated past the memory bound.
+func TestBodyRewrite_ZipBombDecompressedOverCapPassedThrough(t *testing.T) {
+	t.Parallel()
+
+	// Highly repetitive: large decompressed, tiny compressed.
+	plain := bytes.Repeat([]byte("www.facebook.com "), 4000) // ~68 KiB
+	gz := gzipBytes(t, plain)
+	if int64(len(gz)) >= int64(len(plain)) {
+		t.Fatalf("test setup: gzip did not shrink the payload")
+	}
+
+	// Cap sits above the compressed size but far below the decompressed size,
+	// so the compressed read fits and the decompressed read is what trips.
+	cap := int64(len(gz)) + 64
+	if cap >= int64(len(plain)) {
+		t.Fatalf("test setup: cap %d not below decompressed size %d", cap, len(plain))
+	}
+	br := fbRewriter(t, func(c *config.BodyRewriteConfig) { c.MaxBytes = cap })
+
+	hdr := http.Header{}
+	hdr.Set("Content-Type", "text/html")
+	hdr.Set("Content-Encoding", "gzip")
+	res := textRes(io.NopCloser(bytes.NewReader(gz)), hdr)
+
+	var logbuf bytes.Buffer
+	br.apply(context.Background(), slogText(&logbuf), res)
+
+	got := drain(t, res)
+	if !bytes.Equal(got, gz) {
+		t.Fatalf("zip-bomb body was not passed through as the original gzip bytes")
+	}
+	if res.Header.Get("Content-Encoding") != "gzip" {
+		t.Fatalf("Content-Encoding = %q, want gzip preserved on passthrough", res.Header.Get("Content-Encoding"))
+	}
+}
+
+// TestBodyRewrite_ConcurrentSharedRewriter runs many goroutines through one
+// shared *bodyRewriter on gzip bodies, under -race, to prove the compiled
+// rewriter holds no per-request mutable state.
+func TestBodyRewrite_ConcurrentSharedRewriter(t *testing.T) {
+	t.Parallel()
+
+	br := fbRewriter(t, nil)
+	plain := []byte(strings.Repeat("x", 100) + " www.facebook.com and facebook.com " + strings.Repeat("y", 100))
+	want := bytes.ReplaceAll(plain, []byte("www.facebook.com"), []byte("facebook.test"))
+	want = bytes.ReplaceAll(want, []byte("facebook.com"), []byte("facebook.test"))
+	gz := gzipBytes(t, plain)
+
+	const n = 64
+	var wg sync.WaitGroup
+	wg.Add(n)
+	for i := 0; i < n; i++ {
+		go func() {
+			defer wg.Done()
+			hdr := http.Header{}
+			hdr.Set("Content-Type", "text/html")
+			hdr.Set("Content-Encoding", "gzip")
+			res := textRes(io.NopCloser(bytes.NewReader(gz)), hdr)
+			br.apply(context.Background(), discardLogger(), res)
+			got, err := io.ReadAll(res.Body)
+			if err != nil {
+				t.Errorf("read: %v", err)
+				return
+			}
+			if !bytes.Equal(got, want) {
+				t.Errorf("concurrent rewrite mismatch")
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// slogText builds a text slog.Logger writing to w at debug level, so tests can
+// assert on emitted warnings.
+func slogText(w io.Writer) *slog.Logger {
+	return slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: slog.LevelDebug}))
+}
+
+// TestBodyRewrite_ClientAwareEncoding is the D2-1 regression: on every response
+// path the client must never receive a Content-Encoding it did not offer. The
+// proxy forces gzip upstream only when the client itself accepts gzip; a
+// client that offered only identity or br must get an identity response, even
+// on a passthrough path (image, over-cap) where the upstream body is relayed
+// verbatim.
+func TestBodyRewrite_ClientAwareEncoding(t *testing.T) {
+	t.Parallel()
+
+	// A well-behaved backend: it honours the Accept-Encoding the proxy sends
+	// (gzip only if gzip was requested) and serves one of three bodies by path.
+	textBody := []byte(strings.Repeat("ok ", 50) + "see www.facebook.com here")
+	bigBody := []byte(strings.Repeat("www.facebook.com padding ", 4000)) // compresses tiny, decompresses huge
+	pngBody := append([]byte{0x89, 'P', 'N', 'G'}, []byte(" www.facebook.com ")...)
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gzipReq := strings.Contains(r.Header.Get("Accept-Encoding"), "gzip")
+		var body []byte
+		switch r.URL.Path {
+		case "/text":
+			w.Header().Set("Content-Type", "text/html")
+			body = textBody
+		case "/big":
+			w.Header().Set("Content-Type", "text/html")
+			body = bigBody
+		case "/png":
+			w.Header().Set("Content-Type", "image/png")
+			body = pngBody
+		}
+		if gzipReq {
+			gz := gzipBytes(t, body)
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("Content-Length", itoa(len(gz)))
+			w.Write(gz)
+			return
+		}
+		w.Header().Set("Content-Length", itoa(len(body)))
+		w.Write(body)
+	}))
+	t.Cleanup(backend.Close)
+
+	cfg := fbConfig(t, backend.URL)
+	cfg.BodyRewrite.MaxBytes = 2048 // /big exceeds this once decoded
+	u := mustUpstream(t, cfg)
+
+	clients := []struct {
+		name       string
+		accept     string // inbound client Accept-Encoding; "" means header absent
+		allowsGzip bool
+	}{
+		{"gzip", "gzip", true},
+		{"identity", "identity", false},
+		{"absent", "", true},
+		{"br_only", "br", false},
+		{"gzip_q0", "gzip;q=0, identity", false},
+	}
+	paths := []string{"/text", "/big", "/png"}
+
+	for _, c := range clients {
+		for _, path := range paths {
+			t.Run(c.name+path, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodGet, path, nil)
+				req.Host = "facebook.test"
+				if c.accept != "" {
+					req.Header.Set("Accept-Encoding", c.accept)
+				}
+				rec := httptest.NewRecorder()
+				u.ServeHTTP(rec, req)
+				res := rec.Result()
+				body, _ := io.ReadAll(res.Body)
+				res.Body.Close()
+
+				enc := res.Header.Get("Content-Encoding")
+				// The core invariant: never an encoding the client did not offer.
+				if enc == "gzip" && !c.allowsGzip {
+					t.Fatalf("client %q got Content-Encoding gzip it did not offer (path %s)", c.accept, path)
+				}
+				if enc != "" && enc != "gzip" {
+					t.Fatalf("unexpected Content-Encoding %q", enc)
+				}
+				// If identity reached the client, it must be readable as such:
+				// a gzip magic prefix under no/identity encoding is corruption.
+				if enc == "" && bytes.HasPrefix(body, []byte{0x1f, 0x8b}) {
+					t.Fatalf("client %q got gzip bytes under identity encoding (path %s)", c.accept, path)
+				}
+				if res.StatusCode != http.StatusOK {
+					t.Fatalf("status = %d, want 200", res.StatusCode)
+				}
+			})
+		}
+	}
+}
+
+// TestBodyRewrite_HeadNotRewritten checks a HEAD response keeps its upstream
+// Content-Length (§7.2) and is not zeroed by buffering, while header rewriting
+// still applies.
+func TestBodyRewrite_HeadNotRewritten(t *testing.T) {
+	t.Parallel()
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		// The GET representation would be 12345 bytes; a HEAD advertises that.
+		w.Header().Set("Content-Length", "12345")
+		w.Header().Set("Report-To", "https://www.facebook.com/err")
+		// net/http suppresses the body for a HEAD automatically.
+	}))
+	t.Cleanup(backend.Close)
+
+	u := mustUpstream(t, fbConfig(t, backend.URL))
+	req := httptest.NewRequest(http.MethodHead, "/page", nil)
+	req.Host = "facebook.test"
+	rec := httptest.NewRecorder()
+	u.ServeHTTP(rec, req)
+	res := rec.Result()
+	body, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+
+	if cl := res.Header.Get("Content-Length"); cl != "12345" {
+		t.Fatalf("HEAD Content-Length = %q, want 12345 passed through (§7.2)", cl)
+	}
+	if len(body) != 0 {
+		t.Fatalf("HEAD response gained %d body bytes", len(body))
+	}
+	// Header rewriting still runs on a HEAD.
+	if got := res.Header.Get("Report-To"); !strings.Contains(got, "facebook.test") {
+		t.Fatalf("Report-To = %q, want it rewritten on a HEAD", got)
+	}
+}
+
+// TestBodyRewrite_RewrittenBodyWithdrawsRangeValidators checks a body that is
+// actually rewritten has Accept-Ranges removed and a strong ETag weakened, so a
+// later Range request cannot splice original bytes onto the rewritten output.
+func TestBodyRewrite_RewrittenBodyWithdrawsRangeValidators(t *testing.T) {
+	t.Parallel()
+
+	t.Run("rewritten_response", func(t *testing.T) {
+		backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			w.Header().Set("Accept-Ranges", "bytes")
+			w.Header().Set("ETag", `"strong-v1"`)
+			io.WriteString(w, "go to www.facebook.com")
+		}))
+		t.Cleanup(backend.Close)
+
+		u := mustUpstream(t, fbConfig(t, backend.URL))
+		res, body := doGet(t, u, "facebook.test")
+
+		if !strings.Contains(string(body), "facebook.test") {
+			t.Fatalf("precondition: body was not rewritten: %q", body)
+		}
+		if res.Header.Get("Accept-Ranges") != "" {
+			t.Fatalf("Accept-Ranges = %q, want it withdrawn on a rewritten body", res.Header.Get("Accept-Ranges"))
+		}
+		if et := res.Header.Get("ETag"); et != `W/"strong-v1"` {
+			t.Fatalf("ETag = %q, want it weakened to W/\"strong-v1\"", et)
+		}
+	})
+
+	t.Run("passthrough_response_keeps_validators", func(t *testing.T) {
+		// An image is passed through untouched, so its validators must survive.
+		raw := []byte("\x89PNG not rewritten")
+		backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "image/png")
+			w.Header().Set("Accept-Ranges", "bytes")
+			w.Header().Set("ETag", `"img-v1"`)
+			w.Write(raw)
+		}))
+		t.Cleanup(backend.Close)
+
+		u := mustUpstream(t, fbConfig(t, backend.URL))
+		res, _ := doGet(t, u, "facebook.test")
+
+		if res.Header.Get("Accept-Ranges") != "bytes" {
+			t.Fatalf("Accept-Ranges was withdrawn on a passthrough body")
+		}
+		if res.Header.Get("ETag") != `"img-v1"` {
+			t.Fatalf("ETag was altered on a passthrough body")
+		}
+	})
+}
+
+// TestBodyRewrite_SubdomainAutoPairs covers the P6 addition: with subdomains on
+// and auto_host on, the registrable suffix is mapped to the local domain, so the
+// substring replacer folds every sub.<suffix> occurrence to sub.<local> — that
+// substring behaviour IS the whole-domain mechanism. Third-party hosts are left
+// byte-identical, and the known aljazeera.network false positive is pinned, not
+// fixed (there is no word-boundary notion in a substring replacer).
+func TestBodyRewrite_SubdomainAutoPairs(t *testing.T) {
+	t.Parallel()
+
+	br, err := compileBodyRewriter("aj", mustURL(t, "https://www.aljazeera.net"), "aljazeera.colasloth.com",
+		config.BodyRewriteConfig{Enabled: true}, "aljazeera.net")
+	if err != nil {
+		t.Fatalf("compileBodyRewriter error = %v", err)
+	}
+	if br == nil {
+		t.Fatal("rewriter is nil; the auto-host pairs should have produced rules")
+	}
+
+	in := `a=https://askaj-api.aljazeera.net/x b=api.aljazeera.net c=https:\/\/www.aljazeera.net d=https://aja.ws e=https://ajplus.net f=https://cdn.cookielaw.org g=aljazeera.network`
+	want := `a=https://askaj-api.aljazeera.colasloth.com/x b=api.aljazeera.colasloth.com c=https:\/\/aljazeera.colasloth.com d=https://aja.ws e=https://ajplus.net f=https://cdn.cookielaw.org g=aljazeera.colasloth.comwork`
+
+	if got := br.replacer.Replace(in); got != want {
+		t.Fatalf("subdomain auto-pair rewrite mismatch:\n got = %q\nwant = %q", got, want)
+	}
+
+	// Third-party hosts must survive untouched on their own, too.
+	for _, host := range []string{"https://aja.ws", "https://ajplus.net", "https://cdn.cookielaw.org"} {
+		if got := br.replacer.Replace(host); got != host {
+			t.Errorf("third-party host %q was altered to %q", host, got)
+		}
 	}
 }

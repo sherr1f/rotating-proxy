@@ -145,6 +145,13 @@ func (c *Config) validateSecurity(v *collector) {
 			v.add(key, "is empty")
 			continue
 		}
+		// A wildcard "*.<base>" entry widens the destination surface to every
+		// host under base (§9.1, subdomain mode). It is handled separately
+		// because normaliseHost would reject the leading "*." as a stray label.
+		if base, isWild := strings.CutPrefix(strings.TrimSpace(d), "*."); isWild {
+			validateWildcardDestination(v, key, d, base, seen)
+			continue
+		}
 		host := normaliseHost(d)
 		if host != d {
 			v.add(key, "%q must be a bare lowercase host with no port, scheme or path (did you mean %q?)", d, host)
@@ -161,6 +168,43 @@ func (c *Config) validateSecurity(v *collector) {
 			"The proxy may now dial loopback, link-local (169.254.169.254 cloud metadata), " +
 			"RFC1918 and CGNAT addresses. Use this only in tests or on an isolated network.")
 	}
+}
+
+// validateWildcardDestination checks a "*.<base>" allowed_destinations entry.
+// base is the tail after the "*.". A wildcard turns a single host into "every
+// host under base", so it is shape-checked strictly and the enlarged surface is
+// always announced with a warning.
+//
+// It must be a bare lowercase hostname (no scheme, port or path) with at least
+// two labels and must not be an IP: "*.net"/"*.com" would hand the proxy a
+// whole public suffix, and "*.1.2.3.4" is meaningless. There is deliberately no
+// public-suffix list here (the dependency rule allows only yaml.v3), so a
+// multi-label public suffix such as "*.co.uk" is NOT recognised as over-broad —
+// that breadth is the operator's responsibility, and the warning says so.
+func validateWildcardDestination(v *collector, key, raw, base string, seen map[string]bool) {
+	if base == "" {
+		v.add(key, "%q has no base after \"*.\"", raw)
+		return
+	}
+	if _, err := netip.ParseAddr(base); err == nil {
+		v.add(key, "%q: an IP address cannot be a wildcard base", raw)
+		return
+	}
+	if !hostnameRE.MatchString(base) {
+		v.add(key, "%q: %q is not a bare lowercase hostname tail (no scheme, port or path)", raw, base)
+		return
+	}
+	if strings.Count(base, ".") < 1 {
+		v.add(key, "%q: a wildcard base needs at least two labels; %q is a public suffix and would be far too broad", raw, base)
+		return
+	}
+	entry := "*." + base
+	if seen[entry] {
+		v.add(key, "duplicate entry %q", entry)
+		return
+	}
+	seen[entry] = true
+	warnf("security.allowed_destinations: %q permits dialling EVERY host under %q, a much larger destination surface than a single host. No public-suffix list is available, so a multi-label public suffix (e.g. \"*.co.uk\") is NOT rejected as over-broad; that is the operator's responsibility.", entry, base)
 }
 
 func (c *Config) validateLogging(v *collector) {
@@ -190,11 +234,6 @@ func (c *Config) validateUpstreams(v *collector) {
 		return
 	}
 
-	allowed := make(map[string]bool, len(c.Security.AllowedDestinations))
-	for _, d := range c.Security.AllowedDestinations {
-		allowed[normaliseHost(d)] = true
-	}
-
 	domains := make(map[string]string, len(c.Upstreams)) // local_domain → upstream name
 	for _, name := range sortedUpstreamNames(c.Upstreams) {
 		u := c.Upstreams[name]
@@ -207,12 +246,244 @@ func (c *Config) validateUpstreams(v *collector) {
 			v.add("upstreams", "an upstream name may not be empty")
 		}
 		c.validateLocalDomain(v, u, base+".local_domain", name, domains)
-		c.validateTarget(v, u, base+".target", allowed)
+		c.validateTarget(v, u, base+".target")
 		validateCABundle(v, base+".transport.ca_bundle", u.Transport.CABundle)
 		validateTransport(v, u, base+".transport")
 		validatePolicy(v, base+".request_headers", &u.RequestHeaders, headers.Request)
 		validatePolicy(v, base+".response_headers", &u.ResponseHeaders, headers.Response)
+		validateBodyRewrite(v, base+".body_rewrite", &u.BodyRewrite)
+		c.validateSubdomains(v, base+".subdomains", u)
 	}
+}
+
+// validateSubdomains checks the opt-in whole-domain mode. Like
+// validateBodyRewrite it is a no-op for a disabled block: the fields are inert
+// and warning about an unused suffix would be noise.
+//
+// The rules (§9.1, subdomain mode):
+//
+//   - The effective suffix (SubdomainSuffix) must be a bare lowercase hostname
+//     with at least two labels — a single-label suffix would route a whole
+//     public suffix through one upstream.
+//   - The target host must be the suffix or a host under it, and must not be an
+//     IP: the static target and the subdomains it fans out to have to agree.
+//   - allowed_destinations must cover "*.<suffix>", otherwise the per-request
+//     destination check would reject every mapped host at runtime. The error
+//     names the exact entry to add.
+//   - Each allow entry is a lowercase LDH label sequence, with no duplicates.
+//   - max_depth is in 0..5 (0 means "no label cap beyond the 253-byte limit").
+//
+// The 253-byte local_domain+prefix bound is left to runtime: it depends on the
+// client-supplied prefix, which validation never sees.
+func (c *Config) validateSubdomains(v *collector, base string, u *UpstreamConfig) {
+	s := &u.Subdomains
+	if !s.Enabled {
+		return
+	}
+
+	suffix := u.SubdomainSuffix()
+	switch {
+	case suffix == "":
+		v.add(base+".upstream_suffix", "cannot be determined: set it explicitly, or give the upstream a target whose host is the registrable domain")
+	case !hostnameRE.MatchString(suffix):
+		v.add(base+".upstream_suffix", "%q is not a bare lowercase hostname", suffix)
+	case strings.Count(suffix, ".") < 1:
+		v.add(base+".upstream_suffix", "%q must have at least two labels: a single-label suffix would route an entire public suffix through this upstream", suffix)
+	default:
+		c.validateSubdomainTarget(v, base, u, suffix)
+		c.validateSubdomainAllowlist(v, base, suffix)
+	}
+
+	seen := make(map[string]bool, len(s.Allow))
+	for i, a := range s.Allow {
+		key := fmt.Sprintf("%s.allow[%d]", base, i)
+		if a == "" {
+			v.add(key, "is empty")
+			continue
+		}
+		if a != strings.ToLower(a) || !hostnameRE.MatchString(a) {
+			v.add(key, "%q is not a lowercase LDH label sequence (e.g. \"askaj-api\")", a)
+			continue
+		}
+		tooLong := false
+		for _, label := range strings.Split(a, ".") {
+			if len(label) > 63 {
+				v.add(key, "label %q is longer than 63 bytes", label)
+				tooLong = true
+				break
+			}
+		}
+		if tooLong {
+			continue
+		}
+		if seen[a] {
+			v.add(key, "duplicate entry %q", a)
+			continue
+		}
+		seen[a] = true
+	}
+
+	if s.MaxDepth < 0 || s.MaxDepth > 5 {
+		v.add(base+".max_depth", "must be between 0 and 5 (got %d)", s.MaxDepth)
+	}
+
+	if c.Security.AllowPrivateIPs {
+		warnf("%s is enabled together with security.allow_private_ips: a client-chosen subdomain prefix now controls part of the dialled host AND SSRF containment is off; keep allow_private_ips false outside tests.", base)
+	}
+}
+
+// validateSubdomainTarget enforces that the static target host agrees with the
+// subdomain suffix (target errors themselves are left to validateTarget).
+func (c *Config) validateSubdomainTarget(v *collector, base string, u *UpstreamConfig, suffix string) {
+	t, err := url.Parse(u.Target)
+	if err != nil || t.Hostname() == "" {
+		return
+	}
+	host := strings.ToLower(t.Hostname())
+	if _, err := netip.ParseAddr(host); err == nil {
+		v.add(base, "the target host %q is an IP address; subdomain proxying needs a hostname target under %q", host, suffix)
+		return
+	}
+	if host != suffix && !strings.HasSuffix(host, "."+suffix) {
+		v.add(base, "the target host %q is not under upstream_suffix %q: the static target and the subdomain suffix must agree", host, suffix)
+	}
+}
+
+// validateSubdomainAllowlist requires a wildcard allowed_destinations entry that
+// covers every host the mapper can produce ("<prefix>."+suffix). A broader
+// wildcard that already covers the suffix as a host covers every subdomain of
+// it too, so DestinationAllowed-style coverage of the suffix itself is the
+// exact condition.
+func (c *Config) validateSubdomainAllowlist(v *collector, base, suffix string) {
+	for _, d := range c.Security.AllowedDestinations {
+		if wbase, ok := strings.CutPrefix(strings.ToLower(strings.TrimSpace(d)), "*."); ok {
+			if suffix == wbase || strings.HasSuffix(suffix, "."+wbase) {
+				return
+			}
+		}
+	}
+	v.add(base, "subdomain proxying under %q requires a wildcard destination: add %q to security.allowed_destinations", suffix, "*."+suffix)
+}
+
+// validateBodyRewrite checks the opt-in response-body rewriter. compile time
+// (proxy.compileBodyRewriter) rejects the same malformed entries, but doing it
+// here too is what gives the operator the dotted key and the whole list of
+// problems at once (§8.2) instead of one error per restart.
+//
+// A disabled block is not checked at all: it is inert, and warning about a
+// commented-out mapping that nothing reads would be noise.
+func validateBodyRewrite(v *collector, base string, b *BodyRewriteConfig) {
+	if !b.Enabled {
+		return
+	}
+	if b.MaxBytes < 0 {
+		v.add(base+".max_bytes", "must not be negative (got %d)", b.MaxBytes)
+	}
+	for i, h := range b.Hosts {
+		key := fmt.Sprintf("%s.hosts[%d]", base, i)
+		// Trim + lowercase only, matching what the compiler stores: going
+		// through normaliseHost would quietly accept "https://instagram.com"
+		// (net.SplitHostPort reads it as host "https"), and hostnameRE is what
+		// actually rejects a scheme, port or path here.
+		from := strings.ToLower(strings.TrimSpace(h.From))
+		to := strings.ToLower(strings.TrimSpace(h.To))
+		// A CR/LF/NUL is caught before the hostname shape so the operator sees
+		// the injection, not the vaguer "not a bare hostname" — though
+		// hostnameRE would reject a control char on its own (it is anchored
+		// and the char class has no control bytes), so this is belt and braces
+		// for the one field that is also a header-value source.
+		switch {
+		case from == "":
+			v.add(key+".from", "is required: it is the hostname to replace")
+		case checkRewriteValue(v, key+".from", h.From):
+			// CR/LF/NUL already reported; skip the hostname check.
+		case !hostnameRE.MatchString(from):
+			v.add(key+".from", "%q is not a bare hostname: no scheme, port or path (use body_rewrite.rules for a non-hostname replacement)", h.From)
+		}
+		switch {
+		case to == "":
+			v.add(key+".to", "is required: it is the local domain to point at")
+		case checkRewriteValue(v, key+".to", h.To):
+		case !hostnameRE.MatchString(to):
+			v.add(key+".to", "%q is not a bare hostname: no scheme, port or path", h.To)
+		}
+		if from != "" && from == to {
+			v.add(key, "from == to (%q): the mapping would do nothing", from)
+		}
+	}
+	for i, r := range b.Rules {
+		key := fmt.Sprintf("%s.rules[%d]", base, i)
+		if r.From == "" {
+			v.add(key+".from", "is required: it is the literal text to replace")
+			continue
+		}
+		// Both ends are substituted verbatim into response bodies AND, via
+		// rewrite_headers, into response header values, so a CR/LF/NUL here is
+		// a header-injection vector in the very component meant to sanitise
+		// (§5.6). "to" is checked even though it may legitimately be empty
+		// (a deletion rule), because an empty string passes the guard anyway.
+		fromBad := checkRewriteValue(v, key+".from", r.From)
+		toBad := checkRewriteValue(v, key+".to", r.To)
+		if !fromBad && !toBad && r.From == r.To {
+			v.add(key, "from == to (%q): the rule would do nothing", r.From)
+		}
+	}
+	validateRewriteHeaders(v, base, b.RewriteHeaders)
+}
+
+// bodyRewriteExcludedHeaders mirrors proxy.bodyRewriteExcludedHeaders: the
+// response headers the body rewriter silently refuses to touch. Set-Cookie
+// and Location have their own rewrite paths (§7.4 cookies, rewrite_location);
+// the hop-by-hop headers are framing-owned and must never be text-rewritten.
+// config cannot import proxy (that would be an import cycle), so the set is
+// restated here; it is small and stable.
+var bodyRewriteExcludedHeaders = func() map[string]struct{} {
+	m := map[string]struct{}{}
+	for _, h := range []string{
+		"Set-Cookie", "Location",
+		"Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization",
+		"Te", "Trailer", "Transfer-Encoding", "Upgrade",
+	} {
+		m[textproto.CanonicalMIMEHeaderKey(h)] = struct{}{}
+	}
+	return m
+}()
+
+// validateRewriteHeaders warns — rather than errors — about rewrite_headers
+// entries the compiler will silently drop. A nil pointer means "use the
+// built-in default set" and names nothing to warn about; an explicit list may
+// mix headers that work with ones that do not, and the operator must keep the
+// working ones, so a dropped entry is a warning (§8.2 style, like
+// allow_private_ips), never a fatal error. Each warning names the exact key
+// and why the entry is ignored so a config that "rewrites Set-Cookie" does not
+// quietly do nothing.
+func validateRewriteHeaders(v *collector, base string, names *[]string) {
+	if names == nil {
+		return
+	}
+	for i, h := range *names {
+		name := strings.TrimSpace(h)
+		if name == "" {
+			continue
+		}
+		canon := textproto.CanonicalMIMEHeaderKey(name)
+		if _, excluded := bodyRewriteExcludedHeaders[canon]; excluded {
+			warnf("%s.rewrite_headers[%d]: header %q cannot be rewritten by the body rewriter and will be ignored; it has its own rewrite path (Set-Cookie via the cookies block, Location via rewrite_location) or is a framing-owned hop-by-hop header", base, i, canon)
+		}
+	}
+}
+
+// checkRewriteValue rejects CR/LF/NUL in a body-rewrite replacement value and
+// reports it against key, returning true when the value was rejected. These
+// values reach response header values as well as bodies (via rewrite_headers),
+// so the same injection guard the header engine applies to set/add values
+// (§5.6) is applied here.
+func checkRewriteValue(v *collector, key, value string) bool {
+	if err := headers.ValidateValue(value); err != nil {
+		v.add(key, "%v", err)
+		return true
+	}
+	return false
 }
 
 func (c *Config) validateLocalDomain(v *collector, u *UpstreamConfig, key, name string, domains map[string]string) {
@@ -257,7 +528,7 @@ func (c *Config) validateLocalDomain(v *collector, u *UpstreamConfig, key, name 
 // to "/" and "//" collapses to "/" — the proxy would silently hand the upstream
 // a different path than the client asked for (T-PRX-09). Hence: empty Path,
 // RawPath, RawQuery, Fragment and User.
-func (c *Config) validateTarget(v *collector, u *UpstreamConfig, key string, allowed map[string]bool) {
+func (c *Config) validateTarget(v *collector, u *UpstreamConfig, key string) {
 	if u.Target == "" {
 		v.add(key, "is required")
 		return
@@ -316,7 +587,10 @@ func (c *Config) validateTarget(v *collector, u *UpstreamConfig, key string, all
 		}
 	}
 
-	if !allowed[strings.ToLower(host)] {
+	// DestinationAllowed is the same matcher the request path uses, so an exact
+	// entry still matches exactly while a wildcard "*.<base>" can now cover a
+	// static target host that falls under base too.
+	if !c.Security.DestinationAllowed(host) {
 		v.add(key, "host %q does not appear in security.allowed_destinations", host)
 	}
 }

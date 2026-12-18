@@ -6,53 +6,162 @@ bound for a fixed, administrator-defined set of upstream origins.
 
 ```
 browser ──TLS──▶ Caddy ──plaintext HTTP/1.1──▶ go-proxy :8080 ──TLS──▶ upstream origin
-                 (httpbin.test,               (all header policy,
-                  api.test)                    SSRF containment,
+                 (httpbin.colasloth.com,               (all header policy,
+                  api.colasloth.com)                    SSRF containment,
                                                Location/cookie rewriting)
 ```
 
-Caddy terminates TLS for the local `.test` domains and does **nothing else**.
+Caddy terminates TLS for the local `.colasloth.com` domains and does **nothing else**.
 The Go proxy owns all header policy. Changing what headers are added, removed or
 replaced is a config edit plus a restart — never a code change.
 
 ---
 
-## ⚠️ Scope boundary (read this first — non-negotiable)
-
-**This proxy does NOT make a third-party consumer website work from a renamed
-local origin.** Pointing `facebook.test`, `google.test` or `yourbank.test` at the
-real thing will not work, and **an implementation that claims it does is wrong
-and must be rejected at review.**
+## ⚠️ Scope boundary (read this first)
 
 **In scope:** proxying APIs, internal services, partner endpoints, and web
 origins **you control or that are designed to be embedded**. Header rewriting,
 auth-header injection, request/response hygiene, SSRF containment, streaming
 passthrough.
 
-**Explicitly out of scope:** transparently serving a third-party consumer site
-from a different hostname. Header transformation alone cannot do it, because:
+Everything the proxy does by default is **header-only** and streams. Serving a
+third-party consumer site from a renamed origin needs more than that, because an
+absolute `https://www.facebook.com/…` URL baked into the returned HTML takes the
+browser straight off your proxy on the first click. For *that* case there is one
+opt-in extra, described next — but read its limits before you reach for it.
 
-- **Absolute URLs and separate asset hosts** (`fbcdn.net`, `gstatic.com`, …)
-  are fetched directly by the browser and bypass the proxy entirely.
-- **`Set-Cookie` carries `Domain=`, `Secure`, `SameSite`.** The browser rejects
-  or mis-scopes those cookies on a different origin, so sessions break.
-- **CSP, CORS, `Origin`/`Referer` validation and anti-CSRF tokens** all reject
-  the renamed origin.
-- **HSTS preload** forces HTTPS for the real domain, and canonical-host
-  redirects bounce the user straight back off your proxy.
-- **OAuth `redirect_uri` allowlists, service workers and WebSocket origins** all
-  key on the real host.
+### Opt-in body rewriting (`body_rewrite`)
 
-Making that work needs a full **content-rewriting engine** — HTML, CSS `url()`,
-JavaScript, JSON payloads, `Location`, cookie `Domain`. That is a different
-project with a different risk profile and it is deliberately not built here.
+A per-upstream `body_rewrite` block lets the proxy rewrite **textual response
+bodies**, swapping absolute upstream URLs and hostnames back to the local
+domain so in-page links stay on the proxy. It is **off unless you enable it**;
+the `facebook`, `instagram`, `claude` and `aljazeera` example upstreams turn it
+on, the `httpbin` and `api` upstreams do not.
 
-All examples in this repo therefore use origins that are safe to proxy:
-`httpbin.test → https://httpbin.org` and `api.test → https://api.example.com`.
+```yaml
+body_rewrite:
+  enabled: true
+  # auto_host (default true once enabled) derives the upstream's own mappings,
+  # e.g. www.facebook.com -> facebook.colasloth.com AND facebook.com -> facebook.colasloth.com.
+  auto_host: true
+  # Extra hostname mappings for domains this upstream does not itself target.
+  # Each entry covers the bare and the "www." form. Hostnames only -- no scheme.
+  hosts:
+    - from: "facebook.com"
+      to:   "facebook.colasloth.com"
+  # Literal, ordered substitutions for anything that is not a hostname.
+  rules: []
+  # Which bodies are eligible, matched on the media type before ';'.
+  # Empty = the built-in text set (html/css/js/json/plain/…).
+  content_types: []
+  # Cap on the buffered body. 0 = built-in default. A body over the cap (by
+  # declared or actual size) is streamed through UNMODIFIED instead.
+  max_bytes: 0
+  # Response headers whose values also get the From->To replacer (they carry
+  # absolute upstream URLs the browser beacons to, e.g. Reporting-Endpoints).
+  # nil = built-in default set; an explicit [] disables header rewriting.
+```
 
-**Legal note.** Only proxy destinations you are authorised to proxy. Several of
-the categories above — consumer platforms in particular — prohibit it in their
-terms of service.
+**What it costs.** A rewritten response is **fully buffered**, decompressed,
+substituted and re-emitted identity-encoded with a corrected `Content-Length`.
+For an eligible body on that upstream you therefore **give up streaming and the
+bounded-memory guarantee** — the two reasons to leave `write_timeout`/`read_timeout`
+at `0s` still hold, but this upstream now holds whole bodies in memory up to
+`max_bytes`. Non-textual or over-cap bodies still stream untouched.
+
+**What it still does NOT do** — the honest part, and why this is not general
+site-mirroring:
+
+- **Separate asset hosts** (`fbcdn.net`, `gstatic.com`, …) are fetched by the
+  browser directly and never reach the proxy, so they are not rewritten unless
+  you both route them through an upstream and list them under `hosts`.
+- **Login, CSRF and anti-bot** survive untouched. `Origin`/`Referer` checks,
+  anti-CSRF tokens and server-side bot detection reject the renamed origin;
+  rewriting URLs in the HTML does not forge a valid session.
+- **Cookies, OAuth `redirect_uri` allowlists, service workers and WebSocket
+  origins** key on the real host. The example upstreams strip `Content-Security-Policy`
+  and `Strict-Transport-Security` and rewrite cookie `Domain=` to make casual
+  browsing render, but that weakens the browser's protections and still does not
+  make an authenticated flow work.
+- **Hostname rewriting is a substring/suffix match, so siblings and look-alikes
+  are not handled.** `aljazeera.network` is a *different* registrable domain that
+  merely starts with `aljazeera.net` — it is not under the `*.aljazeera.net`
+  wildcard and is hit directly. Likewise `aljazeera.com` is a separate
+  registrable domain from `aljazeera.net`; it is **not** covered by the whole-domain
+  `aljazeera` upstream and the browser reaches it directly.
+- **Whole-domain mode (`subdomains`) still does not forge sessions.** It gets the
+  `api-*.aljazeera.net` CORS backends onto the proxy and rewrites
+  `Origin`/`Referer`/`Access-Control-Allow-Origin`, but **authenticated or
+  credentialed** API calls, CSRF tokens, reCAPTCHA and OAuth still key on the real
+  host and fail from the renamed origin. Third-party and video hosts
+  (CDNs, player/analytics domains on other registrable domains) stay direct and
+  are not proxied or rewritten.
+
+Treat `body_rewrite` as a convenience for *viewing* embeddable or
+you-control content under a local name, not as a way to transparently operate
+someone else's authenticated product. If you need robust mirroring, that is a
+different project with a different risk profile.
+
+All header-only examples use origins that are safe to proxy:
+`httpbin.colasloth.com → https://httpbin.org` and `api.colasloth.com → https://api.example.com`.
+
+**Legal note.** Only proxy destinations you are authorised to proxy. Consumer
+platforms in particular commonly prohibit it in their terms of service; enabling
+`body_rewrite` against them does not make it permitted.
+
+### Whole-domain sites (`subdomains`)
+
+Some sites serve their HTML from `www.<site>` but then have the browser make
+same-origin `fetch`/XHR calls to **sibling API subdomains** — e.g. Al Jazeera's
+pages call `api-<something>.aljazeera.net`. Those endpoints are CORS-guarded, so
+the browser blocks them when the page is served from a renamed origin: rewriting
+hostnames in the HTML is not enough, because each API subdomain is a *different
+host* that never reaches the proxy.
+
+The opt-in `subdomains` block turns one upstream into the owner of a whole
+registrable domain. With it enabled, the proxy maps **every** subdomain, not just
+the apex:
+
+```
+<prefix>.aljazeera.colasloth.com   <->   <prefix>.aljazeera.net
+         aljazeera.colasloth.com   <->   www.aljazeera.net   (apex -> target)
+```
+
+so `api-ttf.aljazeera.colasloth.com` dials `api-ttf.aljazeera.net`, rides the
+proxy, and the `Origin`/`Referer` (inbound) and `Access-Control-Allow-Origin`
+(outbound) rewriting keeps CORS satisfied. Cookies stay **off**.
+
+```yaml
+subdomains:
+  enabled: true
+  # upstream_suffix is the registrable domain every <prefix> anchors to. OPTIONAL:
+  # it auto-derives from the target host minus a leading "www.", so for
+  # target https://www.aljazeera.net it derives to "aljazeera.net". Set it
+  # explicitly only when the target host is not the registrable domain.
+  upstream_suffix: "aljazeera.net"
+  allow: []        # optional prefix allowlist; omit = any valid LDH prefix
+  max_depth: 0     # optional label-count cap on the prefix; 0 = no cap (0..5)
+```
+
+Two things are **required** alongside it:
+
+1. **A covering wildcard destination.** `security.allowed_destinations` must
+   contain `*.<upstream_suffix>` (e.g. `*.aljazeera.net`). Startup fails and
+   names the exact entry to add if it is missing — the mapper would otherwise
+   produce hosts the SSRF allowlist rejects.
+2. **A per-site Caddy address + wildcard DNS.** A Caddy wildcard matches a
+   *single* label, so the shipped `*.colasloth.com` block does **not** cover
+   `api-ttf.aljazeera.colasloth.com` (two labels under `colasloth`). Each
+   whole-domain site needs its own `*.<site>.colasloth.com` address on the Caddy
+   site line, **and** a matching wildcard DNS record for
+   `*.aljazeera.colasloth.com` — per RFC 4592 a `*.colasloth.com` record does not
+   cover names beneath `aljazeera.colasloth.com`. `tls internal` mints the
+   wildcard certificate.
+
+With `body_rewrite` also enabled on the same upstream, `auto_host` plus the
+subdomain suffix auto-pair derive `aljazeera.net -> aljazeera.colasloth.com` and
+`<prefix>.aljazeera.net -> <prefix>.aljazeera.colasloth.com` automatically, so no
+explicit `hosts:` entries are needed for the upstream's own domain.
 
 ---
 
@@ -133,12 +242,12 @@ network.
 
 ```sh
 make ca                                        # writes ./caddy-root.crt
-curl --cacert caddy-root.crt https://httpbin.test/get
+curl --cacert caddy-root.crt https://httpbin.colasloth.com/get
 ```
 
 Import `caddy-root.crt` into your browser/OS trust store for a green padlock.
 (If Caddy is installed on the host, `caddy trust` does the same thing.) For a
-throwaway check, `curl -k https://httpbin.test/get` skips verification.
+throwaway check, `curl -k https://httpbin.colasloth.com/get` skips verification.
 
 If you would rather not trust a local CA at all, drop `tls internal` from
 `caddy/Caddyfile` and add `auto_https off` to its global block to serve plain
@@ -147,7 +256,7 @@ HTTP.
 ### 5. Verify
 
 ```sh
-curl --cacert caddy-root.crt https://httpbin.test/get | jq .headers
+curl --cacert caddy-root.crt https://httpbin.colasloth.com/get | jq .headers
 ```
 
 You should see `"User-Agent": "CustomProxy/1.0"` and
@@ -183,23 +292,37 @@ failures are reported at once, each naming its offending dotted key
 | `shared_secret_env` | env var holding the Caddy→Go shared secret (≥ 32 bytes, no whitespace/quotes/braces/backslashes). |
 | `max_request_body_size` | enforced by a `Content-Length` precheck **and** `http.MaxBytesReader`. |
 | `allow_private_ips` | `false`. Setting it `true` disables SSRF containment and logs a loud warning. |
-| `allowed_destinations` | host allowlist. Every upstream `target` host must appear here or startup fails. |
+| `allowed_destinations` | host allowlist. Every upstream `target` host must appear here or startup fails. An entry may also be a wildcard `*.<base>` (see below). |
+
+A `*.<base>` entry permits dialling **any host strictly under `base`** (host must
+end in `.base`; the bare `base` itself and look-alikes like `evilbase` are not
+matched). It exists for whole-domain `subdomains` upstreams, which fan out to
+hosts not known until request time. `base` must have **at least two labels** —
+`*.net` / `*.com` are rejected at startup as whole public suffixes. Note this
+**enlarges the SSRF surface** from one host to an entire subtree: there is no
+public-suffix list, so an over-broad multi-label base such as `*.co.uk` is **not**
+rejected and is the operator's responsibility.
 
 ### `logging`
 
 `level`, `format` (`json`/`text`), `redact_headers` (values replaced with
-`[redacted]`), `log_request_body` (bodies are never logged).
+`[redacted]`), `log_request_body` (bodies are never logged). Each access-log line
+also carries an `upstream_host` field — the host actually dialled, which for a
+`subdomains` upstream is the per-request `<prefix>.<suffix>` rather than the
+static target.
 
 ### `upstreams.<name>`
 
 | Key | Meaning |
 |---|---|
-| `local_domain` | the `.test` hostname clients use. Unique, lowercase. **This is the routing key.** |
+| `local_domain` | the `.colasloth.com` hostname clients use. Unique, lowercase. **This is the routing key.** |
 | `target` | `https://host` — scheme `https` (or `http` only with `allow_insecure_upstream: true`), non-empty host, and **no path, query or fragment**. Even a trailing slash (`https://host/`) is rejected. |
 | `rewrite_location` | default `true`. Rewrites an upstream-host `Location` back to the local domain. Foreign and relative `Location` values are left alone; redirects are **never followed**. |
 | `transport` | per-upstream `*http.Transport` built once at startup: dial/TLS/response-header/idle/expect-continue timeouts, conn pool sizes, `force_http2`, optional `ca_bundle`. |
 | `cookies` | `forward_request_cookies`, `pass_set_cookie`, `rewrite_domain`, `force_secure`. Cookies are governed **only** here, never by the header engine. |
 | `request_headers` / `response_headers` | the policy blocks below. |
+| `subdomains` | **off by default** — opt-in whole-domain mode. `enabled`, `upstream_suffix` (optional; auto-derives from the target host minus `www.`), `allow` (optional prefix allowlist), `max_depth` (optional, `0..5`). Maps `<prefix>.<local_domain>` <-> `<prefix>.<upstream_suffix>`. Requires a covering `*.<upstream_suffix>` in `allowed_destinations` and a per-site Caddy address + wildcard DNS. See "Whole-domain sites" above. |
+| `body_rewrite` | **off by default** — the opt-in response-body text rewriter (the §1.2 content-rewriting exclusion). `auto_host` (default on) derives `<target host> -> <local_domain>` plus the `www.`-stripped parent. `hosts: [{from, to}]` adds any other domain, each entry covering both the bare and `www.` form, so `instagram.com` also catches `www.instagram.com`. `rules: [{from, to}]` are literal, non-hostname replacements. Longest `from` wins. Also `content_types`, `max_bytes` (default 8 MiB), `rewrite_headers`. A rewritten response is **buffered, not streamed**. |
 
 ### Template variables
 
@@ -356,10 +479,10 @@ These are known, deliberate, and documented rather than fixed.
 
 ## Troubleshooting
 
-**`curl: (6) Could not resolve host: httpbin.test`**
-The `/etc/hosts` entries are missing. Run `make hosts`. Use **`.test`**, never
+**`curl: (6) Could not resolve host: httpbin.colasloth.com`**
+The `/etc/hosts` entries are missing. Run `make hosts`. Use **`.colasloth.com`**, never
 `.local` — RFC 6762 reserves `.local` for mDNS, and Avahi / `systemd-resolved`
-will intercept the lookup before your hosts file gets a say. `.test` is reserved
+will intercept the lookup before your hosts file gets a say. `.colasloth.com` is reserved
 by RFC 2606 for exactly this.
 
 **`curl: (60) SSL certificate problem: unable to get local issuer certificate`**

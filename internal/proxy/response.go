@@ -37,6 +37,18 @@ func (u *Upstream) modifyResponse(res *http.Response) error {
 	// engine, which treats Set-Cookie as exempt (§5.8).
 	if !u.cookies.PassSetCookie {
 		res.Header.Del("Set-Cookie")
+	} else if u.hosts != nil {
+		// Subdomain upstream: a cookie Domain is mapped through the whole-domain
+		// mapper, so Domain=.aljazeera.net -> aljazeera.colasloth.com and
+		// Domain=x.aljazeera.net -> x.aljazeera.colasloth.com. This code is
+		// inert unless pass_set_cookie is on (it is off in every real config).
+		headers.RewriteSetCookiesFunc(
+			res.Header,
+			u.hosts.toLocal,
+			u.cookies.RewriteDomain,
+			u.cookies.ForceSecure,
+			rc.ClientProto == "https",
+		)
 	} else {
 		headers.RewriteSetCookies(
 			res.Header,
@@ -48,13 +60,21 @@ func (u *Upstream) modifyResponse(res *http.Response) error {
 		)
 	}
 
+	// 2b. CORS response side (subdomain upstreams only, BEFORE the header engine
+	// so a policy rule still has the last word). An API that echoed a SPECIFIC
+	// Access-Control-Allow-Origin — the mapped upstream origin we sent in the
+	// request — has it bent back to the client-facing origin so the browser's
+	// same-origin check passes. A "*" wildcard and any foreign origin are left
+	// alone, and Vary / Access-Control-Allow-Credentials are never touched.
+	u.rewriteCORS(res.Header, rc)
+
 	// 3. Response header policy (§5.2, identical ordering to the request side).
 	u.responsePolicy.Apply(res.Header, headers.Vars{
 		RequestID:    rc.RequestID,
 		ClientHost:   rc.ClientHost,
 		ClientIP:     rc.ClientIP,
 		ClientProto:  rc.ClientProto,
-		UpstreamHost: u.target.Host,
+		UpstreamHost: upstreamHost(u, rc),
 	})
 
 	// 4. Location (§7.3). After the policy so that a policy-set Location is
@@ -115,23 +135,83 @@ func (u *Upstream) rewriteLocationHeader(ctx context.Context, h http.Header, rc 
 	if loc.Host == "" {
 		return
 	}
-	if !sameHost(loc.Host, loc.Scheme, u.target.Host, u.target.Scheme) {
-		u.log.DebugContext(ctx, "foreign Location relayed untouched",
-			slog.String("request_id", rc.RequestID), slog.String("location_host", loc.Host))
-		return
-	}
 
 	proto := rc.ClientProto
 	if proto == "" {
 		proto = "https"
 	}
-	host := rc.ClientHost
-	if host == "" {
-		host = u.localDomain
+
+	// Same-host: the redirect points back at the host this request was actually
+	// dialled to. For a mapped subdomain request that is the resolved upstream
+	// host, not the static target — comparing against rc.UpstreamHost is what
+	// makes a self-redirect from an API subdomain come back to the matching
+	// local subdomain (rc.ClientHost), not to the apex.
+	resolvedHost := upstreamHost(u, rc)
+	if sameHost(loc.Host, loc.Scheme, resolvedHost, u.target.Scheme) {
+		host := rc.ClientHost
+		if host == "" {
+			host = u.localDomain
+		}
+		loc.Scheme = proto
+		loc.Host = host
+		h.Set("Location", loc.String())
+		return
 	}
-	loc.Scheme = proto
-	loc.Host = host
-	h.Set("Location", loc.String())
+
+	// Sibling subdomain: a redirect to a DIFFERENT host still under the upstream
+	// suffix (e.g. the API points the browser at www.aljazeera.net) is bent back
+	// to the matching local subdomain so the client stays inside the proxy.
+	if u.hosts != nil {
+		if local, ok := u.hosts.toLocal(loc.Hostname()); ok {
+			loc.Scheme = proto
+			loc.Host = local
+			h.Set("Location", loc.String())
+			return
+		}
+	}
+
+	u.log.DebugContext(ctx, "foreign Location relayed untouched",
+		slog.String("request_id", rc.RequestID), slog.String("location_host", loc.Host))
+}
+
+// upstreamHost returns the outbound host authority for this request: the
+// dynamically resolved subdomain host recorded in reqctx, or the static target
+// host when nothing resolved it (a plain upstream, or a hand-built response in
+// a test). It is the value the response-side rewrites compare and expand
+// against, kept in one place so cookies, CORS and Location agree.
+func upstreamHost(u *Upstream, rc *reqctx.Info) string {
+	if rc != nil && rc.UpstreamHost != "" {
+		return rc.UpstreamHost
+	}
+	return u.target.Host
+}
+
+// rewriteCORS maps an echoed Access-Control-Allow-Origin back to the
+// client-facing origin for a subdomain upstream. A "*" wildcard, an empty
+// header, and any origin whose host the mapper does not recognise are left
+// untouched; Vary and Access-Control-Allow-Credentials are never considered.
+func (u *Upstream) rewriteCORS(h http.Header, rc *reqctx.Info) {
+	if u.hosts == nil {
+		return
+	}
+	const acao = "Access-Control-Allow-Origin"
+	v := h.Get(acao)
+	if v == "" || v == "*" {
+		return
+	}
+	o, err := url.Parse(v)
+	if err != nil || o.Host == "" {
+		return
+	}
+	local, ok := u.hosts.toLocal(o.Hostname())
+	if !ok {
+		return
+	}
+	proto := rc.ClientProto
+	if proto == "" {
+		proto = "https"
+	}
+	h.Set(acao, proto+"://"+local)
 }
 
 // sameHost compares two authorities for equality after lower-casing and

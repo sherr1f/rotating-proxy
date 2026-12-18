@@ -17,10 +17,14 @@ import (
 	"github.com/local/go-proxy/internal/config"
 )
 
-// defaultBodyRewriteMaxBytes caps how much of a response body the rewriter
-// will buffer in memory. A body larger than this — compressed or decompressed
-// — is streamed through untouched, so the §7.1 bounded-memory guarantee is
-// only ever broken by at most this much per in-flight rewrite.
+// defaultBodyRewriteMaxBytes caps the DECODED body size the rewriter will
+// buffer; a larger body (compressed over the cap, or decompressing over it) is
+// streamed through untouched. This bounds but does not equal peak memory: a
+// rewritten body holds, briefly and simultaneously, the buffered source bytes,
+// the string copy strings.Replacer requires as input, and the rewritten output
+// buffer — so peak is on the order of three times MaxBytes per in-flight
+// rewrite, not one. The §7.1 bounded-memory guarantee is relaxed by that much
+// only for a rewrite-enabled upstream.
 const defaultBodyRewriteMaxBytes = 8 << 20 // 8 MiB
 
 // defaultBodyRewriteContentTypes is the eligible media-type set when the
@@ -91,6 +95,64 @@ type bodyRewriter struct {
 	rewriteHeaders map[string]struct{}
 }
 
+// bodyRewritePair is one compiled From->To substitution. It exists at package
+// level so the host-expansion helpers below can hand pairs back to
+// compileBodyRewriter.
+type bodyRewritePair struct{ from, to string }
+
+// appendHostPair appends from->to unless it is degenerate (either end empty,
+// or the two already equal). A degenerate pair is dropped silently rather than
+// reported: these pairs are derived, not written, so an upstream whose target
+// host already equals its local domain is not a user error.
+func appendHostPair(pairs []bodyRewritePair, from, to string) []bodyRewritePair {
+	if from == "" || to == "" || from == to {
+		return pairs
+	}
+	return append(pairs, bodyRewritePair{from, to})
+}
+
+// appendHostPairUnique is appendHostPair that also drops a pair whose From is
+// already present, so the subdomain suffix pair does not duplicate the
+// registrable-parent pair expandAutoHost may have emitted (e.g. target
+// www.aljazeera.net with suffix aljazeera.net yields the same "aljazeera.net"
+// From from both paths). A duplicate From is harmless to strings.Replacer but
+// untidy; this keeps the compiled pair list minimal.
+func appendHostPairUnique(pairs []bodyRewritePair, from, to string) []bodyRewritePair {
+	if from == "" || to == "" || from == to {
+		return pairs
+	}
+	for _, p := range pairs {
+		if p.from == from {
+			return pairs
+		}
+	}
+	return append(pairs, bodyRewritePair{from, to})
+}
+
+// expandAutoHost derives the auto_host pairs for an upstream's own target: the
+// full target host, then its registrable parent when the host carries a
+// leading "www.". It deliberately does NOT invent a "www." form for a host
+// that lacks one -- a target of graph.facebook.com means exactly that host.
+func expandAutoHost(pairs []bodyRewritePair, host, to string) []bodyRewritePair {
+	pairs = appendHostPair(pairs, host, to)
+	if parent := strings.TrimPrefix(host, "www."); parent != host {
+		pairs = appendHostPair(pairs, parent, to)
+	}
+	return pairs
+}
+
+// expandConfiguredHost derives the pairs for one body_rewrite.hosts entry.
+// Unlike expandAutoHost it covers BOTH www forms whichever way the entry is
+// written, because the user naming a domain means "every occurrence of this
+// site" -- "instagram.com" is meant to catch www.instagram.com too. The longer
+// "www." form is emitted first so it survives the longest-From-first sort as
+// its own rule rather than being produced by the shorter one.
+func expandConfiguredHost(pairs []bodyRewritePair, host, to string) []bodyRewritePair {
+	bare := strings.TrimPrefix(host, "www.")
+	pairs = appendHostPair(pairs, "www."+bare, to)
+	return appendHostPair(pairs, bare, to)
+}
+
 // compileBodyRewriter builds the rewriter for an upstream, or returns nil when
 // the feature is off or resolves to no effective rules. A malformed explicit
 // rule is a startup error that names the upstream, surfaced where cmd/proxy
@@ -98,11 +160,16 @@ type bodyRewriter struct {
 //
 // Rule order (requirement 2): the auto-host rules first — full target host,
 // then the registrable parent when the host has a leading "www." — then the
+// configured Hosts in file order (each expanded to both www forms), then the
 // explicit Rules in file order. The combined list is then stable-sorted by
 // From length descending before it reaches the replacer, so overlapping rules
 // are deterministic (longest wins) while equal-length rules keep the specified
 // order.
-func compileBodyRewriter(name string, target *url.URL, localDomain string, cfg config.BodyRewriteConfig) (*bodyRewriter, error) {
+// subdomainSuffix is optional and used only by the subdomains feature: when a
+// non-empty suffix is supplied and auto_host is on, the registrable suffix is
+// also mapped to the local domain. It is variadic purely to keep the historical
+// four-argument call sites (and their tests) unchanged.
+func compileBodyRewriter(name string, target *url.URL, localDomain string, cfg config.BodyRewriteConfig, subdomainSuffix ...string) (*bodyRewriter, error) {
 	if !cfg.Enabled {
 		return nil, nil
 	}
@@ -110,25 +177,49 @@ func compileBodyRewriter(name string, target *url.URL, localDomain string, cfg c
 		return nil, fmt.Errorf("proxy: upstream %q: body_rewrite.max_bytes is negative (%d)", name, cfg.MaxBytes)
 	}
 
-	type pair struct{ from, to string }
-	var pairs []pair
+	var pairs []bodyRewritePair
 
-	// Auto-host rules. Degenerate ones (empty or From==To, e.g. a target host
-	// that already equals the local domain) are silently skipped: they cannot
-	// be a user error the way a hand-written rule can.
+	// Auto-host rules, derived from this upstream's own target. Degenerate
+	// ones (empty or From==To, e.g. a target host that already equals the
+	// local domain) are silently skipped: they cannot be a user error the way
+	// a hand-written rule can.
 	autoHost := cfg.AutoHost == nil || *cfg.AutoHost
 	if autoHost && target != nil {
-		host := strings.ToLower(target.Hostname())
-		if host != "" && host != localDomain {
-			pairs = append(pairs, pair{host, localDomain})
-		}
-		if registrable := strings.TrimPrefix(host, "www."); registrable != host &&
-			registrable != "" && registrable != localDomain {
-			pairs = append(pairs, pair{registrable, localDomain})
+		pairs = expandAutoHost(pairs, strings.ToLower(target.Hostname()), localDomain)
+		// Subdomain mode: map the registrable suffix itself to the local domain.
+		// This matters when the target is NOT www.<suffix> (e.g. target
+		// api.aljazeera.net, suffix aljazeera.net) where expandAutoHost's www
+		// strip would not have produced the bare suffix. Because the replacer
+		// rewrites ONLY the suffix, an occurrence of sub.<suffix> in a body
+		// becomes sub.<localDomain> on its own — for a subdomain site that
+		// substring behaviour IS the mechanism, no per-subdomain rule needed.
+		if len(subdomainSuffix) > 0 {
+			if s := strings.ToLower(strings.TrimSpace(subdomainSuffix[0])); s != "" {
+				pairs = appendHostPairUnique(pairs, s, localDomain)
+			}
 		}
 	}
 
-	// Explicit rules, validated strictly.
+	// Configured host mappings: any other domain this upstream should point
+	// back at the proxy. Validated strictly — these are hand-written — and
+	// lower-cased, because a hostname is case-insensitive while the replacer
+	// is not, so the stored form must be the one that appears in a body.
+	for i, h := range cfg.Hosts {
+		from := strings.ToLower(strings.TrimSpace(h.From))
+		to := strings.ToLower(strings.TrimSpace(h.To))
+		if from == "" {
+			return nil, fmt.Errorf("proxy: upstream %q: body_rewrite.hosts[%d]: empty from", name, i)
+		}
+		if to == "" {
+			return nil, fmt.Errorf("proxy: upstream %q: body_rewrite.hosts[%d]: empty to", name, i)
+		}
+		if from == to {
+			return nil, fmt.Errorf("proxy: upstream %q: body_rewrite.hosts[%d]: from == to (%q)", name, i, from)
+		}
+		pairs = expandConfiguredHost(pairs, from, to)
+	}
+
+	// Explicit literal rules, validated strictly.
 	for i, r := range cfg.Rules {
 		if r.From == "" {
 			return nil, fmt.Errorf("proxy: upstream %q: body_rewrite.rules[%d]: empty from", name, i)
@@ -136,7 +227,7 @@ func compileBodyRewriter(name string, target *url.URL, localDomain string, cfg c
 		if r.From == r.To {
 			return nil, fmt.Errorf("proxy: upstream %q: body_rewrite.rules[%d]: from == to (%q)", name, i, r.From)
 		}
-		pairs = append(pairs, pair{r.From, r.To})
+		pairs = append(pairs, bodyRewritePair{r.From, r.To})
 	}
 
 	if len(pairs) == 0 {
@@ -278,6 +369,13 @@ func (br *bodyRewriter) apply(ctx context.Context, log *slog.Logger, res *http.R
 	if res.StatusCode != http.StatusOK {
 		return
 	}
+	// A HEAD has no body to rewrite, and §7.2 requires its upstream
+	// Content-Length (which describes the GET representation) to pass through
+	// untouched. Buffering would read zero bytes and stamp Content-Length: 0.
+	// Header rewriting still runs — it is a separate step in modifyResponse.
+	if res.Request != nil && res.Request.Method == http.MethodHead {
+		return
+	}
 	if !br.eligibleContentType(res) {
 		return
 	}
@@ -334,16 +432,41 @@ func (br *bodyRewriter) apply(ctx context.Context, log *slog.Logger, res *http.R
 		plaintext = decoded
 	}
 
-	rewritten := br.replacer.Replace(string(plaintext))
+	// Write directly into the output buffer rather than materialising an
+	// intermediate rewritten string and then copying it to []byte: WriteString
+	// streams the replacer's output straight into buf, saving one full-body
+	// copy. string(plaintext) is the one copy the Replacer API still forces.
+	var buf bytes.Buffer
+	buf.Grow(len(plaintext))
+	_, _ = br.replacer.WriteString(&buf, string(plaintext))
+	newLen := buf.Len()
 
-	res.Body = bytesBody([]byte(rewritten))
-	res.ContentLength = int64(len(rewritten))
-	res.Header.Set("Content-Length", strconv.Itoa(len(rewritten)))
+	res.Body = bytesBody(buf.Bytes())
+	res.ContentLength = int64(newLen)
+	res.Header.Set("Content-Length", strconv.Itoa(newLen))
 	// We are emitting identity now.
 	res.Header.Del("Content-Encoding")
 	// A length-changing rewrite invalidates any byte-range framing. We only
 	// rewrite 200s so Content-Range should be absent, but drop it defensively.
 	res.Header.Del("Content-Range")
+	// The rewritten identity bytes are a different representation than the
+	// upstream's: a cache or a Range request keyed on the old validators would
+	// splice original (possibly gzip) bytes onto this output and corrupt it.
+	// Weaken a strong ETag and withdraw range support for THIS response only
+	// (passthrough responses above are never touched).
+	res.Header.Del("Accept-Ranges")
+	weakenETag(res.Header)
+}
+
+// weakenETag downgrades a strong ETag to a weak one so a conditional request
+// cannot treat the rewritten representation as byte-identical to the upstream's
+// original. A missing or already-weak ETag is left alone.
+func weakenETag(h http.Header) {
+	et := h.Get("ETag")
+	if et == "" || strings.HasPrefix(et, "W/") {
+		return
+	}
+	h.Set("ETag", "W/"+et)
 }
 
 // readCapped reads up to maxBytes+1 bytes from r. capHit is true when the

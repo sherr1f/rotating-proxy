@@ -25,3 +25,10 @@
 go.work
 
 # End of https://www.toptal.com/developers/gitignore/api/go
+
+### go-proxy secrets ###
+# Never commit real secrets. .env holds PROXY_SHARED_SECRET / API_TOKEN.
+# .env.example (a deliberately invalid placeholder) IS tracked on purpose.
+.env
+*.env
+!.env.example

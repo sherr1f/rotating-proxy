@@ -28,7 +28,9 @@ import (
 //     without synchronisation.
 //   - Upstream is written by the router on the handler goroutine before the
 //     request is forwarded, and read by the access log after the handler
-//     returns.
+//     returns. UpstreamHost is written by proxy.Upstream the same way — on the
+//     handler goroutine before forwarding — and read by Rewrite, ModifyResponse
+//     and the access log.
 //   - ErrorCode is written only by the proxy's ErrorHandler, on the handler
 //     goroutine, and read by the access log after the handler returns.
 //   - RoundTripStart, FirstByte, BodyLimitExceeded and Hijacked are written
@@ -47,6 +49,15 @@ type Info struct {
 
 	// Upstream is the configured upstream name, set by the Router.
 	Upstream string
+
+	// UpstreamHost is the outbound host authority the request is dialled to
+	// (host, with the target's port when it has one). For a plain upstream it is
+	// the static target host; for a whole-domain subdomain upstream it is the
+	// dynamically resolved subdomain host. It is written once by
+	// proxy.Upstream.ServeHTTP on the handler goroutine, before the request is
+	// forwarded, and read by Rewrite, ModifyResponse and the access log — the
+	// same single-writer-then-publish discipline as Upstream above.
+	UpstreamHost string
 
 	// Start is when the request entered the server.
 	Start time.Time

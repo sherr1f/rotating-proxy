@@ -422,6 +422,7 @@ func AccessLog(log *slog.Logger) Middleware {
 					slog.String("client_host", rc.ClientHost),
 					slog.String("client_ip", rc.ClientIP),
 					slog.String("upstream", rc.Upstream),
+					slog.String("upstream_host", rc.UpstreamHost),
 					slog.String("method", r.Method),
 					slog.String("path", r.URL.Path),
 					slog.Int("status", rec.status),

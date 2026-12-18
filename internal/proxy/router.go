@@ -20,6 +20,11 @@ const maxHostLen = 253
 // atomic.Pointer; in-flight requests keep serving from the old one (§8.3).
 type Router struct {
 	byDomain map[string]*Upstream
+	// byWildcardBase indexes the subdomain-enabled upstreams by their local
+	// domain, which is the base of the wildcard they own. Lookup consults it
+	// only after an exact miss, so an explicit upstream for a specific
+	// subdomain always wins over the wildcard that would otherwise cover it.
+	byWildcardBase map[string]*Upstream
 }
 
 // NewRouter indexes the upstreams by local domain.
@@ -29,6 +34,7 @@ type Router struct {
 // traffic going somewhere unexpected) is very hard to diagnose at runtime.
 func NewRouter(ups []*Upstream) (*Router, error) {
 	byDomain := make(map[string]*Upstream, len(ups))
+	byWildcardBase := make(map[string]*Upstream)
 	for i, u := range ups {
 		if u == nil {
 			return nil, fmt.Errorf("proxy: router: upstream at index %d is nil", i)
@@ -40,17 +46,51 @@ func NewRouter(ups []*Upstream) (*Router, error) {
 			return nil, fmt.Errorf("proxy: router: duplicate local_domain %q (upstreams %q and %q)", u.localDomain, prev.name, u.name)
 		}
 		byDomain[u.localDomain] = u
+		if u.hosts != nil {
+			// local_domain uniqueness is already enforced above, so this index
+			// needs no separate duplicate check.
+			byWildcardBase[u.localDomain] = u
+		}
 	}
-	return &Router{byDomain: byDomain}, nil
+	return &Router{byDomain: byDomain, byWildcardBase: byWildcardBase}, nil
 }
 
 // Lookup returns the upstream for an already-normalised routing key.
+//
+// An EXACT local_domain match wins first: a static upstream, or an explicit
+// upstream configured for a specific subdomain (api.aljazeera.colasloth.com),
+// always beats the wildcard that would otherwise cover it. On an exact miss the
+// key's labels are stripped from the left so the FIRST wildcard base found is
+// the longest (most specific) one; that upstream serves the key only if its
+// mapper actually accepts the prefix. Anything else is a miss, which the caller
+// turns into a 421 with no new error code and no enumeration signal — a
+// subdomain of a NON-wildcard upstream is indistinguishable from an unknown
+// host.
 func (rt *Router) Lookup(key string) (*Upstream, bool) {
 	if rt == nil {
 		return nil, false
 	}
-	u, ok := rt.byDomain[key]
-	return u, ok
+	if u, ok := rt.byDomain[key]; ok {
+		return u, true
+	}
+	rest := key
+	for {
+		i := strings.IndexByte(rest, '.')
+		if i < 0 {
+			return nil, false
+		}
+		rest = rest[i+1:]
+		if u, ok := rt.byWildcardBase[rest]; ok {
+			// Longest base wins: this is the first (longest) suffix of the key
+			// that owns a wildcard, so its mapper is the one that decides. A
+			// prefix it rejects is a no_route, not a fall-through to a shorter
+			// base that would route the same name somewhere else.
+			if _, mapped := u.hosts.toUpstream(key); mapped {
+				return u, true
+			}
+			return nil, false
+		}
+	}
 }
 
 // ServeHTTP routes one request, or answers 421 if nothing claims the host.

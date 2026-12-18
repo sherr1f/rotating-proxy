@@ -7,6 +7,8 @@ package config
 
 import (
 	"fmt"
+	"net/url"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -67,6 +69,47 @@ type SecurityConfig struct {
 	AllowedDestinations []string `yaml:"allowed_destinations"`
 }
 
+// DestinationAllowed reports whether host is permitted as a dial destination by
+// allowed_destinations. It is the single matcher used both at startup
+// (validateTarget) and on the request path (proxy.Upstream, for the dynamically
+// resolved subdomain host), so the two can never diverge.
+//
+// Two entry forms:
+//
+//   - A bare host matches only an exactly equal host.
+//   - A wildcard "*.<base>" matches any host strictly UNDER base: host must end
+//     in "."+base with a non-empty prefix. It never matches base itself and
+//     never a host that merely ends in base ("evilbase" vs "*.base").
+//
+// host is normalised (lower-cased, a single trailing dot dropped) before the
+// comparison so that an upper-cased or fully-qualified resolved host still
+// matches the lower-case entries validateSecurity has already shape-checked.
+func (s *SecurityConfig) DestinationAllowed(host string) bool {
+	if s == nil {
+		return false
+	}
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "" {
+		return false
+	}
+	for _, d := range s.AllowedDestinations {
+		entry := strings.ToLower(strings.TrimSpace(d))
+		if base, isWild := strings.CutPrefix(entry, "*."); isWild {
+			// Strictly under base: a non-empty prefix then "."+base. len(h) >
+			// len(base)+1 rejects h == base (empty prefix) while HasSuffix
+			// rejects "evilbase" (no dot before base).
+			if len(h) > len(base)+1 && strings.HasSuffix(h, "."+base) {
+				return true
+			}
+			continue
+		}
+		if h == entry {
+			return true
+		}
+	}
+	return false
+}
+
 // LoggingConfig configures the structured logger.
 type LoggingConfig struct {
 	Level          string   `yaml:"level"`
@@ -87,6 +130,55 @@ type UpstreamConfig struct {
 	RequestHeaders        HeaderPolicyConfig `yaml:"request_headers"`
 	ResponseHeaders       HeaderPolicyConfig `yaml:"response_headers"`
 	BodyRewrite           BodyRewriteConfig  `yaml:"body_rewrite"`
+	Subdomains            SubdomainsConfig   `yaml:"subdomains"`
+}
+
+// SubdomainsConfig is the opt-in "whole-domain" mode: with it enabled, a single
+// upstream owns an entire registrable domain, so EVERY subdomain under the
+// local domain is proxied to the matching subdomain of the upstream suffix
+// (e.g. askaj-api.aljazeera.colasloth.com -> askaj-api.aljazeera.net). This is
+// what lets a browsing upstream reach CORS-guarded API subdomains that live on
+// a sibling host of the page the client is actually viewing.
+//
+// It is OFF by default: an upstream with this block absent or Enabled=false
+// behaves exactly as before (one static target host). Because the feature
+// widens the set of hosts this process will dial, it is tied to a wildcard
+// allowed_destinations entry (validateSubdomains enforces the coupling) and to
+// the per-request destination check in proxy.Upstream.
+type SubdomainsConfig struct {
+	// Enabled turns the whole feature on. Everything else in this block is inert
+	// while it is false (validateSubdomains does not even look at it).
+	Enabled bool `yaml:"enabled"`
+	// UpstreamSuffix is the registrable domain every local subdomain maps onto.
+	// Empty means "derive it from the target host" (see SubdomainSuffix): the
+	// target host with a leading "www." stripped, mirroring auto_host.
+	UpstreamSuffix string `yaml:"upstream_suffix"`
+	// Allow, when non-empty, restricts which subdomain PREFIXES may be proxied:
+	// only a prefix listed here (lowercase LDH label sequence, e.g. "askaj-api")
+	// is accepted, everything else is a 421. Empty means every syntactically
+	// valid prefix is allowed.
+	Allow []string `yaml:"allow"`
+	// MaxDepth caps the number of labels in a subdomain prefix (0 means no cap
+	// beyond the 253-byte host limit). It bounds how deep a client-supplied host
+	// may nest before the mapper refuses it.
+	MaxDepth int `yaml:"max_depth"`
+}
+
+// SubdomainSuffix returns the registrable domain this upstream's subdomains map
+// onto: the explicit UpstreamSuffix when set, otherwise the target host with a
+// single leading "www." stripped — the same rule expandAutoHost uses to derive
+// the registrable parent. It is pure and mutates nothing; an unparsable target
+// yields "", which validateSubdomains reports.
+func (u *UpstreamConfig) SubdomainSuffix() string {
+	if s := strings.ToLower(strings.TrimSpace(u.Subdomains.UpstreamSuffix)); s != "" {
+		return s
+	}
+	t, err := url.Parse(u.Target)
+	if err != nil {
+		return ""
+	}
+	host := strings.ToLower(t.Hostname())
+	return strings.TrimPrefix(host, "www.")
 }
 
 // BodyRewriteConfig turns on in-place text substitution of response bodies
@@ -103,8 +195,14 @@ type BodyRewriteConfig struct {
 	// target host to the local domain and the registrable parent (strip a
 	// leading "www.") to the local domain, before any explicit Rules.
 	AutoHost *bool `yaml:"auto_host"`
+	// Hosts are additional hostname mappings, each expanded the way AutoHost
+	// expands the target: the host as written AND its other www form. One
+	// entry therefore covers both "instagram.com" and "www.instagram.com".
+	// Use this for a domain this upstream does not itself target; use Rules
+	// for any replacement that is not a hostname.
+	Hosts []BodyRewriteHost `yaml:"hosts"`
 	// Rules are additional literal replacements applied in order after the
-	// auto-host rules.
+	// auto-host and Hosts rules.
 	Rules []BodyRewriteRule `yaml:"rules"`
 	// ContentTypes selects which response bodies are eligible. Matching is on
 	// the media type (the part before ';'). Empty means the built-in text set.
@@ -116,6 +214,15 @@ type BodyRewriteConfig struct {
 	// absolute upstream URLs the browser beacons to directly). nil means the
 	// built-in default set; an explicit empty list disables header rewriting.
 	RewriteHeaders *[]string `yaml:"rewrite_headers"`
+}
+
+// BodyRewriteHost is one hostname mapping. Unlike a BodyRewriteRule it is not
+// taken literally: From is expanded into both its bare and its "www." form, so
+// {from: instagram.com, to: instagram.test} rewrites www.instagram.com as well.
+// Both ends are plain hostnames -- no scheme, port or path.
+type BodyRewriteHost struct {
+	From string `yaml:"from"`
+	To   string `yaml:"to"`
 }
 
 // BodyRewriteRule is one literal From->To substitution.
